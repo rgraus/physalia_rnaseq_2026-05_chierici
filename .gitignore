@@ -1,0 +1,10 @@
+# Ignore everything by default
+*
+
+# But track these R-related files
+!.gitignore
+!*.R
+!*.Rmd
+!*.rmd
+!*.qmd
+!*.Qmd
