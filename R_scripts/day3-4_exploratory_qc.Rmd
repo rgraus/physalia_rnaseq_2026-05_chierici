@@ -1,0 +1,436 @@
+---
+title: "Physalia Courses: RNA-Seq for Beginners - Exploratory QC & Normalization"
+date: "May, 2026"
+output: 
+  html_document:
+    theme: readable
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, echo=F, warning=F}
+library(ggplot2)
+library(SummarizedExperiment)
+knitr::opts_chunk$set(tidy.opts=list(width.cutoff=60), tidy=TRUE, warning=FALSE)
+```
+
+```{r}
+se <- readRDS("data_output/se.rds")
+```
+
+# Day 3: Exploratory analysis and quality control
+
+Before jumping into differential expression analysis, we need to understand what our data look like. Exploratory analysis helps us spot problems early (quality issues, sample swaps, contamination, or unexpected patterns) and gives us a feel for the overall structure of the dataset.
+
+In this section, we'll learn how to filter out unexpressed genes, examine library sizes, understand why raw counts need normalization, and apply common normalization methods. Along the way, we'll use some plotting functions that may be new to you (don't worry about the ggplot2 syntax for now, we'll cover it properly later on in the course). For today, focus on **what** the plots show rather than **how** the code produces them.
+
+## Remove unexpressed genes
+
+Not all genes in the genome will be expressed in our airway smooth muscle samples. Many genes will have zero or near-zero counts across all samples: there simply isn't enough data to draw any conclusions about them, and keeping them in the dataset adds noise.
+
+Here we apply a minimal filter: if a gene doesn't have more than 5 counts total across all 8 samples, we remove it.
+
+```{r filter-lowexpr}
+# number of unfiltered genes
+nrow(se)
+
+# remove genes/rows that do not have > 5 total counts across all samples
+se <- se[rowSums(assay(se, "counts")) > 5, ]
+nrow(se)
+```
+
+## Question time!
+
+1. How many of each type of gene (see `gene_biotype`) survived the filtering?
+2. Compare the number of surviving genes using more aggressive thresholds, such as 10 and 20 total counts.
+3. (for discussion) What are pros and cons of more aggressive filtering? What should you consider? 
+
+```{r}
+# your answers here:
+# 1.
+
+# 2.
+
+```
+
+```{r}
+# Solutions
+# 1.
+table(rowData(se)$gene_biotype)
+
+# 2.
+length(which(rowSums(assay(se, "counts")) > 10))
+length(which(rowSums(assay(se, "counts")) > 20))
+```
+
+**Discussion points:**
+
+Con: Risk of removing biologically relevant information
+
+Pros: (1) genes with very low counts are unlikely to be biologically meaningful; (2) fewer genes means fewer statistical tests, which helps with multiple testing correction; (3) more reliable estimation of the mean-variance relationship used by DE methods.
+ 
+Important considerations: Is a gene expressed in at least one experimental group? How many samples within a group express it? (We'll see more principled filtering strategies on Day 4.)
+
+
+## Library size differences
+
+The total number of reads assigned to genes can vary substantially across samples.
+This happens for purely technical reasons (different amounts of RNA input, sequencing lane effects, etc.).
+In practice, this means we **cannot** simply compare a gene's raw count between samples: a higher count might just reflect a deeper-sequenced library, not higher expression.
+
+We call this total number of assigned reads the **library size** of a sample. Let's compare library sizes:
+
+> **A note on syntax:** The code below uses the `|>` pipe and ggplot2 functions. Don't worry about the details — we'll cover ggplot2 later in the course. For now, focus on the resulting plot and what it tells you about the data.
+
+```{r lib-size}
+# compute library size for each sample (e.g., the sum of all counts by sample)
+se$libSize <- colSums(assay(se))
+
+# barplot of library sizes
+colData(se) |>
+  as.data.frame() |>
+  ggplot(aes(x = sample_id, y = libSize / 1e6, fill = condition)) + 
+         geom_bar(stat = "identity") + theme_bw() + 
+         labs(x = "Sample", y = "Total count in millions") + 
+         theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+
+The samples have noticeably different library sizes. We need to account for this before making any comparisons — that's what normalization does.
+
+## Normalization: why raw counts are misleading
+
+Raw counts are the product of the actual RNA expression level (the "interesting" biology) combined with several technical factors (the "uninteresting" part). **Normalization** adjusts the raw counts to remove the uninteresting variation so that expression levels become comparable between and/or within samples.
+
+The main technical factors to consider are:
+ 
+- **Sequencing depth (library size):** A sample sequenced twice as deep will have roughly twice the counts for every gene — even if expression hasn't changed. We must account for this when comparing genes *between samples*.
+
+- **Gene length:** Within the same sample, a longer gene will collect more reads than a shorter gene at the same expression level, simply because there is more "target" to land on. We must account for this when comparing different genes *within a sample*.
+
+- **RNA composition:** If a few genes are very highly expressed in one condition, they "eat up" a disproportionate share of the reads, pushing all other genes' counts down. Some normalization methods (like TMM) account for this.
+
+
+### Common normalization methods
+
+There are several methods, each correcting for different factors. Here are the ones you're most likely to encounter:
+
+| Method | Corrects for | Use case |
+|--------|-------------|----------|
+| **CPM** (counts per million) | Library size | Quick visualization, comparing same gene across samples |
+| **TPM** (transcripts per million) | Library size + gene length | Comparing expression levels across genes within a sample |
+| **TMM** (trimmed mean of M-values) | Library size + RNA composition | **Differential expression analysis** (used by edgeR, and by limma-voom) |
+| **DESeq2 size factors** (median of ratios) | Library size + RNA composition | **Differential expression analysis** (used by DESeq2) |
+
+**The one formula to remember:**
+
+$$\text{CPM} = \frac{\text{count}}{\text{library size}} \times 10^6$$
+
+CPM is the simplest normalization: it rescales each sample's counts so they sum to one million, making samples comparable regardless of sequencing depth. It does **not** correct for gene length — that's where TPM comes in (we'll compute TPM as a bonus exercise).
+
+For differential expression, we'll use **TMM normalization** (via edgeR) as well as **DESeq2 size factors** (via DESeq2). TMM computes a scaling factor for each sample that accounts for both library size and RNA composition differences. On Day 4, we'll see that limma-voom builds on TMM — so understanding it now will pay off.
+
+> **What about RPKM/FPKM?** These are older methods similar to TPM. They are no longer recommended because their values are not directly comparable across samples.
+
+
+## Normalize and visualize
+
+Let's compute normalizations and see the effect visually. We'll work with **log2-transformed** values for plotting, since raw counts are extremely skewed (a few genes have very high counts while most have low counts). The log2 transformation spreads the data out and makes patterns easier to see.
+
+We add a small constant (+1) before taking the log to avoid `log2(0) = -Inf`.
+
+### CPM by hand
+
+```{r cpm-by-hand}
+# get the count matrix
+counts <- assay(se, "counts")
+
+# library sizes (total counts per sample)
+lib_sizes <- colSums(counts)
+lib_sizes
+
+# CPM = count / library_size * 1e6
+# we can use t() to transpose, divide, then transpose back
+cpm_manual <- t(t(counts) / lib_sizes) * 1e6
+
+# verify: column sums should all be 1 million
+colSums(cpm_manual)
+
+cpm_manual[1:5, 1:4]
+```
+
+> **Why `t()` (transpose) twice?** In R, when you divide a matrix by a vector, R recycles the vector along rows. But our library sizes are per-*column* (per sample). So we transpose the matrix (making samples into rows), divide, and transpose back. This is a common idiom you'll see in bioinformatics code.
+
+### CPM with edgeR
+
+The `edgeR` package provides a `cpm()` function that does the same thing in one line:
+
+```{r cpm-edger, message=FALSE}
+library(edgeR)
+
+cpm_edger <- cpm(counts)
+
+# verify it matches our manual calculation
+all.equal(cpm_manual, cpm_edger, check.attributes = FALSE)
+```
+
+### TMM normalization with edgeR
+
+TMM normalization doesn't change the counts directly; instead, it computes a **normalization factor** for each sample. These factors are then used to adjust the library sizes, and the adjusted library sizes are used to compute "effective" CPM values.
+
+```{r tmm}
+# create a DGEList object (edgeR's data container)
+dge <- DGEList(counts = counts)
+
+# compute TMM normalization factors
+dge <- normLibSizes(dge, method = "TMM")  # calcNormFactors() in earlier versions of edgeR
+
+# look at the normalization factors
+dge$samples
+```
+
+The normalization factors are close to 1.
+A factor **greater than 1** means the sample's effective **library size is scaled up** (it had relatively fewer highly expressed genes), and vice versa. The idea is that after this adjustment, the samples become more comparable.
+
+Now let's compute TMM-normalized CPM values:
+
+```{r tmm-cpm}
+cpm_tmm <- cpm(dge)  # uses the normalization factors stored in dge
+
+cpm_tmm[1:5, 1:4]
+```
+
+### Comparing normalizations visually
+
+The best way to understand what normalization does is to look at the data. We'll make **boxplots** of log2 expression per sample under three conditions: raw counts, CPM, and TMM-normalized CPM.
+
+First, let's prepare the data. We need to reshape the matrices into a "long" format for ggplot2: one row per gene-sample combination. We'll use a helper function:
+
+```{r reshape-helper}
+# helper: convert a matrix to a long data frame for plotting
+matrix_to_long <- function(mat, value_name = "value") {
+    df <- data.frame(
+        gene = rep(rownames(mat), ncol(mat)),
+        sample = rep(colnames(mat), each = nrow(mat)),
+        value = as.vector(mat)
+    )
+    colnames(df)[3] <- value_name
+    df
+}
+```
+
+Now let's build the three boxplots (again, don't focus too much on the syntax):
+
+```{r boxplots-comparison, fig.width=12, fig.height=4}
+# prepare long data frames with log2(x + 1) transformation
+df_raw <- matrix_to_long(log2(counts + 1), "log2_expr")
+df_raw$norm <- "Raw counts"
+
+df_cpm <- matrix_to_long(log2(cpm_edger + 1), "log2_expr")
+df_cpm$norm <- "CPM"
+
+df_tmm <- matrix_to_long(log2(cpm_tmm + 1), "log2_expr")
+df_tmm$norm <- "TMM"
+
+# combine into one data frame
+df_all <- rbind(df_raw, df_cpm, df_tmm)
+df_all$norm <- factor(df_all$norm, levels = c("Raw counts", "CPM", "TMM"))
+
+# side-by-side boxplots
+ggplot(df_all, aes(x = sample, y = log2_expr, fill = norm)) +
+    geom_boxplot(outlier.size = 0.3) +
+    facet_wrap(~ norm, scales = "free_y") +
+    theme_bw() +
+    labs(x = "Sample", y = "log2(expression + 1)") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+          legend.position = "none") +
+    scale_fill_manual(values = c("Raw counts" = "#E69F00",
+                                 "CPM" = "#56B4E9",
+                                 "TMM" = "#009E73"))
+```
+
+**What to look for:** In the raw counts panel, the boxplots have different heights (medians) because of library size differences. After CPM normalization, the distributions are more aligned. After TMM normalization, they should be even more comparable — TMM additionally corrects for RNA composition effects.
+
+### Density plots
+
+Density plots show the overall distribution shape. Ideally, after normalization all samples should have a similar distribution:
+
+```{r density-comparison, fig.width=12, fig.height=4}
+# we reuse df_all from above
+ggplot(df_all, aes(x = log2_expr, color = sample)) +
+    geom_density(linewidth = 0.5) +
+    facet_wrap(~ norm) +
+    theme_bw() +
+    labs(x = "log2(expression + 1)", y = "Density") +
+    theme(legend.position = "bottom",
+          legend.text = element_text(size = 7))
+```
+
+You should see the density curves becoming more overlapping after normalization — this confirms that the technical variation between samples has been reduced.
+
+
+## Hands-on: normalization comparison (~15 min)
+
+**Goal:** Write a **self-contained R script** that a colleague could run from scratch to reproduce your analysis. The script should load data, build an SE, and answer three simple questions.
+
+Create a new R script file (e.g., `day3_recap.R`) and structure it in three tasks, each separated by a commented header. Add `sessionInfo()` as the very last line.
+
+**Task 1: load and build.** At the very top of the script, load the required libraries `SummarizedExperiment` and `edgeR`. Starting from the three flat files (`data/counts_featureCounts.txt`, `data/sample_metadata.csv`, `data/gene_metadata.csv`), build a `SummarizedExperiment` object called `se`. Print its dimensions and the first few rows of `colData` to confirm it worked.
+
+> **Hints:** to read the three flat files, recall Parts 1 and 4 from `day3-2_import_and_explore.R`
+
+**Task 2: a simple QC check.** For each sample, compute two numbers: the **library size** (total counts) and the **number of genes detected** (genes with at least 1 count). Add both as new columns to `colData(se)`. Then print a compact table showing `sample_id`, `condition`, `libSize`, and `n_detected`.
+
+> **Hints:** `colSums()` gives per-sample totals. For the detection count, think about what `assay(se) > 0` produces (a matrix of `TRUE`/`FALSE`) and how you can combine it with `colSums()`.
+
+**Task 3: most-expressed genes.** After filtering to keep only genes with total counts > 5, compute CPM using `cpm()` from `edgeR`. Find the **top 10 genes by average CPM across all samples**. Using `rowData(se)`, print a small table with their gene symbol (`gene_name`), biotype (`gene_biotype`), and average CPM.
+
+> **Hints:** `rowMeans(cpm_matrix)` gives the average CPM per gene. Use `order(..., decreasing = TRUE)` and `head(..., 10)` to get the top ones.
+
+Refer to the trace below when you write your full script.
+
+```{r, eval=FALSE}
+## YOUR SCRIPT STARTS HERE
+## -----------------------
+
+# load libraries here
+
+
+## --- Task 1: load and build ---
+
+
+## --- Task 2: simple QC ---
+
+
+## --- Task 3: most-expressed genes ---
+
+
+## sessionInfo() at the very end
+```
+
+```{r}
+# SOLUTION
+
+# setup
+library(SummarizedExperiment)
+library(edgeR)
+
+# --- Task 1: load and build ---
+count_data <- read.delim("data/counts_featureCounts.txt", comment.char = "#")
+rownames(count_data) <- count_data$Geneid
+count_matrix <- as.matrix(count_data[, 7:ncol(count_data)])
+
+sample_metadata <- read.csv("data/sample_metadata.csv")
+gene_metadata   <- read.csv("data/gene_metadata.csv")
+
+# align and build (alignment checks; reorder if needed)
+stopifnot(rownames(count_matrix) == gene_metadata$gene_id)
+stopifnot(colnames(count_matrix) == sample_metadata$sample_id)
+
+se <- SummarizedExperiment(assays = list(counts = count_matrix),
+                           colData = sample_metadata,
+                           rowData = gene_metadata)
+
+dim(se)
+head(colData(se))
+
+
+# --- Task 2: simple QC ---
+colData(se)$libSize <- colSums(assay(se))
+colData(se)$n_detected <- colSums(assay(se) > 0)
+
+# compact table
+as.data.frame(colData(se))[, c("sample_id", "condition",
+                               "libSize", "n_detected")]
+
+
+# --- Task 3: most-expressed genes ---
+se_filt <- se[rowSums(assay(se)) > 5, ]
+cpm_mat <- cpm(assay(se_filt))
+
+mean_cpm <- rowMeans(cpm_mat)
+top10_idx <- head(order(mean_cpm, decreasing = TRUE), 10)
+
+top10 <- data.frame(
+    gene_name = rowData(se_filt)$gene_name[top10_idx],
+    gene_biotype = rowData(se_filt)$gene_biotype[top10_idx],
+    mean_CPM = round(mean_cpm[top10_idx], 1)
+)
+top10
+
+sessionInfo()
+```
+
+### Bonus exercise: compute TPM
+
+TPM (transcripts per million) corrects for both library size and gene length, making it useful for comparing expression levels across different genes.
+
+The formula: first divide each gene's count by its length (in kilobases) to get RPK (reads per kilobase), then divide by the sum of all RPK values (in millions) to get TPM.
+
+Use the `gene_length` column from the gene metadata to compute TPM, then compare its density plot to CPM. What differences do you notice?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint: gene lengths are in rowData(se)$gene_length (in bp)
+##   gene_length_kb <- rowData(se)$gene_length / 1000
+##   rpk <- counts / gene_length_kb
+##   tpm <- t( t(rpk) / colSums(rpk) ) * 1e6
+```
+
+```{r}
+# BONUS SOLUTION
+gene_length_kb <- rowData(se)$gene_length / 1000
+
+# step 1: reads per kilobase (RPK)
+rpk <- counts / gene_length_kb
+
+# step 2: scale per million
+tpm <- t(t(rpk) / colSums(rpk)) * 1e6
+
+# verify: TPM columns should sum to 1 million
+colSums(tpm)
+
+# density plot comparing CPM and TPM
+df_cpm_dens <- matrix_to_long(log2(cpm_edger + 1), "log2_expr")
+df_cpm_dens$norm <- "CPM"
+df_tpm_dens <- matrix_to_long(log2(tpm + 1), "log2_expr")
+df_tpm_dens$norm <- "TPM"
+df_compare <- rbind(df_cpm_dens, df_tpm_dens)
+
+ggplot(df_compare, aes(x = log2_expr, color = sample)) +
+    geom_density(linewidth = 0.5) +
+    facet_wrap(~ norm) +
+    theme_bw() +
+    labs(x = "log2(expression + 1)", y = "Density",
+         title = "CPM vs TPM: density per sample") +
+    theme(legend.position = "bottom",
+          legend.text = element_text(size = 7))
+
+# main difference: TPM redistributes expression values by accounting
+# for gene length — shorter genes get relatively higher values,
+# longer genes get relatively lower values compared to CPM
+```
+
+## Brief note: voom
+
+On Day 4, we'll use **limma-voom** for differential expression analysis. The voom transformation applies its own specific adjustment — modeling the mean-variance relationship in the count data — and it builds on TMM normalization factors internally. So you **won't need to pre-normalize** the counts before running voom; just provide the raw counts with TMM factors, and voom handles the rest.
+
+The key takeaway: understanding TMM is important because voom relies on it under the hood.
+
+# Wrap-up
+
+Today we built the three foundational layers of an RNA-Seq analysis in R:
+
+1. **Data import**: We loaded the count matrix — the output of yesterday's bioinformatics pipeline —, sample metadata, and gene metadata into R.
+
+2. **The SummarizedExperiment container**: We assembled these pieces into a single, coordinated object that keeps counts, sample info, and gene info in sync.
+
+3. **Normalization and QC**: We filtered unexpressed genes, understood why raw counts are misleading, and applied CPM and TMM normalization to make samples comparable.
+
+**Tomorrow (Day 4)** we dive into the main event: differential expression analysis. We'll use the limma-voom pipeline to find genes that are significantly up- or down-regulated by dexamethasone treatment. The SE object and the TMM normalization factors we computed today will be our starting point.
+
+
+
+# License
+
+Partially abridged from materials by Software Carpentry, the Griffith Lab, and the Harvard Chan Bioinformatics Core (HBC) ([Creative Commons - Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/)).

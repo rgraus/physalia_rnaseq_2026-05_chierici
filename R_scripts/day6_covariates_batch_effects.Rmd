@@ -1,0 +1,814 @@
+---
+title: "Physalia Courses: RNA-Seq for Beginners - Covariates & Batch Effects"
+date: "May, 2026"
+output: 
+  html_document:
+    theme: readable
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, echo=F, warning=F, message=F}
+library(edgeR)
+library(limma)
+library(ggplot2)
+library(SummarizedExperiment)
+library(sva)
+knitr::opts_chunk$set(tidy.opts=list(width.cutoff=60), tidy=TRUE, warning=FALSE)
+```
+
+
+# Day 6: Covariates & batch effects
+
+Over the past three days we went from a count matrix to differentially expressed genes, built publication-quality figures, and interpreted our results biologically. All of that was based on a simple two-group comparison: dexamethasone vs. untreated.
+
+In real experiments, though, things are rarely that simple. There are often additional sources of variation — cell line of origin, sequencing batch, patient sex — that can mask or inflate the biological signal if we ignore them.
+
+Today we tackle two practical complications:
+
+1. **Block 1 — Covariates in the model.** We revisit the Airway dataset and add `cell_line` as a covariate. Same data, one extra term in the design formula, dramatically different results.
+
+2. **Block 2 — Batch effects.** We switch to a new dataset with strong batch effects, learn to detect them with PCA, and compare two correction strategies: data correction (ComBat-seq) and statistical modelling (batch in the design formula).
+
+Both blocks build directly on the limma-voom pipeline you learned on Day 4. The functions are the same — `voom`, `lmFit`, `eBayes`, `topTable` — only the design matrix changes.
+
+
+# Block 1 — Including covariates in the model
+
+## Why covariates matter
+
+On Day 4, we analysed the Airway dataset with the design formula `~ condition` (or equivalently, `~ 0 + condition`). This model asks a single question: *which genes differ between dexamethasone and untreated?*
+
+But recall the experimental structure: the 8 samples come from **4 cell lines**, each contributing one treated and one untreated sample. The cell lines are derived from different human donors, so they have different baseline expression profiles. That donor-to-donor variation is real — it shows up in the PCA (remember the secondary clustering you may have noticed on Day 4?) — but it's not what we're interested in.
+
+By ignoring cell line, we're lumping donor variation into the residual noise. This makes it *harder* to detect the treatment effect, because the model has to see through more noise to find the signal.
+
+Including `cell_line` in the design formula tells the model: "I know these samples are paired by donor; account for that before testing for the treatment effect." This reduces the residual variance and gives us more statistical power — often dramatically so.
+
+> **Analogy:** Imagine measuring whether a drug lowers blood pressure. You could compare 4 treated patients to 4 different untreated patients (lots of person-to-person variation to see through). Or you could measure each patient before and after treatment — same people, much less noise. The Airway experiment is the second scenario: each cell line acts as its own control.
+
+
+## Load the Day 4 data
+
+We start from the same `SummarizedExperiment` we used on Day 4.
+
+```{r load-se}
+se <- readRDS("data_output/se.rds")
+se
+```
+
+Let's look at the experimental design again, paying attention to the pairing structure:
+
+```{r show-design}
+colData(se)[, c("sample_id", "cell_line", "condition")]
+```
+
+Each cell line appears exactly twice: once as untreated, once as dexamethasone-treated. This is a **paired** (or **blocked**) design — the strongest kind of design for detecting treatment effects, because each sample has a built-in control.
+
+```{r show-pairing}
+table(colData(se)$cell_line, colData(se)$condition)
+```
+
+Every cell of that table should contain a 1: one sample per combination of cell line and condition.
+
+
+## Build the DGEList and filter (same as Day 4)
+
+This is identical to what we did on Day 4 — same counts, same filtering, same TMM normalization. The only thing that changes is the design matrix.
+
+```{r build-dge}
+counts <- assay(se, "counts")
+sample_info <- as.data.frame(colData(se))
+
+# make sure condition is a factor with "untreated" as reference
+sample_info$condition <- factor(sample_info$condition,
+                                levels = c("untreated", "dexamethasone"))
+
+# make sure cell_line is a factor
+sample_info$cell_line <- factor(sample_info$cell_line)
+
+dge <- DGEList(counts = counts, samples = sample_info)
+```
+
+```{r filter-norm}
+# we use the NEW design (with cell_line) for filtering
+design_cov <- model.matrix(~ cell_line + condition, data = sample_info)
+
+keep <- filterByExpr(dge, design = design_cov)
+table(keep)
+
+dge <- dge[keep, , keep.lib.sizes = FALSE]
+dge <- normLibSizes(dge, method = "TMM")  # previously calcNormFactors()
+```
+
+
+## The new design matrix
+
+On Day 4, our design matrix had two columns (one per condition group). Now we use an **intercept model** with `cell_line` as a blocking factor:
+
+```{r new-design}
+design_cov <- model.matrix(~ cell_line + condition, data = dge$samples)
+colnames(design_cov)
+design_cov
+```
+
+Let's read this matrix column by column:
+
+- `(Intercept)` — the baseline expression level (untreated samples from the reference cell line).
+- `cell_lineN061011`, `cell_lineN080611`, `cell_lineN61311` — adjustments for each non-reference cell line relative to the reference (`N052611` - the 1st factor level). These "absorb" the donor-to-donor differences.
+- `conditiondexamethasone` — the effect of dexamethasone **after** accounting for cell-line differences. This is the coefficient we care about.
+
+> **Key point:** We use the formula `~ cell_line + condition` (with intercept), not `~ 0 + cell_line + condition`. With the intercept form, the `conditiondexamethasone` coefficient directly gives us the treatment effect, so we can extract it from `topTable` without needing `makeContrasts`. This is the standard approach when including covariates.
+
+> **Order matters:** We write `cell_line` before `condition` in the formula. This tells the model to account for cell-line variation first, then estimate the treatment effect on what's left. While the coefficients are mathematically the same regardless of order, this convention keeps the focus on the variable of interest (listed last) and matches best-practice recommendations.
+
+
+## Run the limma-voom pipeline
+
+The pipeline is exactly the same as Day 4 — only the design matrix has changed.
+
+```{r voom-cov, fig.width=6}
+v_cov <- voom(dge, design_cov, plot = TRUE)
+```
+
+```{r fit-cov}
+fit_cov <- lmFit(v_cov, design_cov)
+fit_cov <- eBayes(fit_cov)
+```
+
+We extract results for the `conditiondexamethasone` coefficient. Because we used the intercept model, this coefficient directly represents the dex vs. untreated contrast — no `makeContrasts` needed.
+
+```{r toptable-cov}
+tt_cov <- topTable(fit_cov, coef = "conditiondexamethasone", number = Inf)
+head(tt_cov)
+```
+
+
+## Exercise 1 — Compare Day 4 vs. Day 6 results
+
+Now for the payoff: does including cell line actually make a difference?
+
+**Part A:** Count the number of DEGs at FDR < 0.05 in the new analysis. Then load the Day 4 results and count the DEGs there. How big is the difference?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: sum(tt_cov$adj.P.Val < 0.05) for the new analysis
+## Hint 2: load the Day 4 results with read.csv("data_output/top_DEGs_limma.csv")
+##         and count genes with adj.P.Val < 0.05
+```
+
+```{r ex1a-compare}
+# Day 6 (with cell_line covariate)
+n_deg_cov <- sum(tt_cov$adj.P.Val < 0.05)
+cat("DEGs with cell_line covariate:", n_deg_cov, "\n")
+
+# Day 4 (without covariate)
+tt_day4 <- read.csv("data_output/top_DEGs_limma.csv", row.names = 1)
+n_deg_day4 <- sum(tt_day4$adj.P.Val < 0.05)
+cat("DEGs without covariate (Day 4):", n_deg_day4, "\n")
+cat("Difference:", n_deg_cov - n_deg_day4, "more DEGs\n")
+```
+
+You should see a substantial jump in the number of DEGs. This isn't because we're "cheating" or inflating false positives — we're simply giving the model the information it needs to separate biological signal from donor noise.
+
+**Part B:** Make a PCA plot of the voom-transformed data, colouring points by `cell_line`. Use `ggplot2`.
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: run prcomp(t(v_cov$E), scale.=TRUE) to get PCA scores
+## Hint 2: build a data frame with PC1, PC2, and columns from sample_info (condition, cell_line)
+## Hint 3: ggplot(pca_df, aes(x = PC1, y = PC2, color = cell_line)) + geom_point(size = 3)
+```
+
+```{r ex1b-pca}
+pca <- prcomp(t(v_cov$E), center = TRUE, scale. = TRUE)
+pct_var <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+
+pca_df <- data.frame(
+    PC1 = pca$x[, 1],
+    PC2 = pca$x[, 2],
+    condition = dge$samples$condition,
+    cell_line = dge$samples$cell_line
+)
+
+ggplot(pca_df, aes(x = PC1, y = PC2, color = cell_line, shape = condition)) +
+    geom_point(size = 3) +
+    labs(x = paste0("PC1 (", pct_var[1], "%)"),
+         y = paste0("PC2 (", pct_var[2], "%)"),
+         title = "PCA — coloured by cell line") +
+    theme_bw()
+```
+
+This plot makes the pairing structure visible: samples from the same cell line sit close together, and within each pair the treated and untreated samples separate along one axis. This is exactly the variation that our `cell_line` term absorbs.
+
+**Part C:** Plot the p-value histogram for the new analysis. Compare it mentally to the Day 4 histogram. Is the peak near zero stronger?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint: hist(tt_cov$P.Value, breaks = 50, col = "grey80")
+```
+
+```{r ex1c-pval}
+hist(tt_cov$P.Value, breaks = 50, col = "grey80",
+     main = "P-value distribution (with cell_line covariate)",
+     xlab = "p-value")
+
+hist(tt_day4$P.Value, breaks = 50, col = "grey80",
+     main = "P-value distribution (Day 4)",
+     xlab = "p-value")
+```
+
+A stronger peak near zero (compared to the Day 4 histogram) confirms that the model now has more power: it's finding more true positives because it has less residual noise to contend with.
+
+
+## Optional stretch: DESeq2 with covariate
+
+If you finish early, try re-running the analysis with DESeq2 using the design `~ cell_line + condition`. The key steps are:
+
+```{r deseq2-cov, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: load the DESeq2 package
+## Hint 2: build a DESeqDataSet from the count matrix and sample_info,
+##         passing the design ~ cell_line + condition
+##         (see ?DESeqDataSetFromMatrix OR day4_differential_expression.Rmd)
+## Hint 3: make sure "untreated" is the reference level for condition
+##         (relevel(..., ref="untreated") is the function you want)
+## Hint 4: drop genes with very low total counts (e.g. keep if rowSums > 5)
+## Hint 5: run the DESeq() function on the object
+## Hint 6: extract results for the condition coefficient with results();
+##         if you're not sure of the coefficient name, check resultsNames()
+## Hint 7: count rows with adjusted p-value padj < 0.05 (use na.rm = TRUE)
+```
+
+You should see a similar jump in DEG count as with limma-voom.
+
+```{r deseq2-cov-sol, eval=FALSE}
+# solution
+library(DESeq2)
+
+dds <- DESeqDataSetFromMatrix(countData = counts,
+                              colData = sample_info,
+                              design = ~ cell_line + condition)
+dds$condition <- relevel(dds$condition, ref = "untreated")
+dds <- dds[rowSums(counts(dds)) > 5, ]
+dds <- DESeq(dds)
+res_cov <- results(dds, name = "condition_dexamethasone_vs_untreated")
+
+sum(res_cov$padj < 0.05, na.rm = TRUE)
+```
+
+
+## Discussion — When to include a covariate
+
+When should you add a variable to your design formula? Consider these guidelines:
+
+- **Include it** if you know a variable is a source of biological or technical variation (cell line, batch, sex, age) and it's not confounded with your condition of interest.
+- **Don't include it** if it's perfectly confounded with your condition — for example, if all treated samples come from female donors and all untreated from male donors, you can't separate sex from treatment.
+- **Don't include too many** — every covariate costs degrees of freedom. With only 8 samples, adding many covariates quickly eats into your power. Our `cell_line` term is worth it because it explains a lot of variance with only 3 extra parameters.
+
+> **Preview of Block 2:** Cell line is a *known* covariate that we planned for in the experimental design. But what happens when the source of unwanted variation is a *technical artefact* — like a sequencing batch — that we didn't plan for? That's what batch effects are, and we'll deal with them next.
+
+---
+
+# Block 2 — Batch effects: detection and correction
+
+## A new dataset
+
+For this block we switch to a different dataset where batch effects are strong and obvious. This dataset comes from the ComBat-seq paper (Zhang et al., 2020) and contains RNA-Seq count data from a cell signalling study.
+
+The data has been pre-staged in the course environment. Let's load it:
+
+```{r load-signature}
+sig_data <- readRDS("data/signature_data.rds")
+sig_data
+```
+
+This is a `SummarizedExperiment` with count data. Let's extract what we need:
+
+```{r extract-signature}
+sig_counts <- assay(sig_data, "counts")
+sig_meta <- as.data.frame(colData(sig_data))
+
+dim(sig_counts)
+head(sig_meta)
+```
+
+The metadata has several columns, but for our purposes we only need three pieces of information: a sample identifier, the batch each sample was processed in, and whether the sample is a control or a mutant. Let's build a clean, simplified metadata table:
+
+```{r simplify-meta}
+sig_meta$sample_id <- rownames(sig_meta)
+sig_meta$condition <- ifelse(sig_meta$isControl, "control", "mutant")
+sig_meta$condition <- factor(sig_meta$condition)
+sig_meta$batch <- factor(sig_meta$batch)
+
+# keep only the columns we need
+sig_meta <- sig_meta[, c("sample_id", "batch", "condition")]
+head(sig_meta)
+```
+
+> **About this dataset.** The original study profiled cell lines expressing different oncogene constructs (e.g., KRAS, HER2, AKT). For simplicity, we've collapsed all non-control samples into a single "mutant" group. The samples were processed in 3 batches, and controls are present in all 3 batches — an important property we'll come back to.
+
+Let's check the batch structure:
+
+```{r batch-structure}
+table(sig_meta$batch, sig_meta$condition)
+```
+
+Controls appear in every batch (though not in equal numbers). This is critical: it means batch and condition are **not confounded**, and we can attempt to separate the two.
+
+
+## Filter low-expressed genes
+
+Before looking for batch effects, we apply the same gene filtering we used before. We'll use a simple approach: keep genes expressed (count > 0) in at least 80% of samples.
+
+```{r filter-signature}
+frac_expressed <- rowSums(sig_counts > 0) / ncol(sig_counts)
+keep_sig <- frac_expressed >= 0.8
+table(keep_sig)
+
+sig_counts_filt <- sig_counts[keep_sig, ]
+dim(sig_counts_filt)
+```
+
+
+## Exercise 2 — Detect the batch effect
+
+PCA is our go-to tool for spotting batch effects. If samples cluster by batch rather than by biology, we have a problem.
+
+**Part A:** Compute log-CPM values from the filtered counts, run PCA, and make a PCA plot coloured by `batch`.
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: build a DGEList from sig_counts_filt and sig_meta, then call
+##         normLibSizes() on it to compute TMM normalisation factors
+## Hint 2: compute log-CPM with cpm() — use log = TRUE and prior.count = 2
+## Hint 3: run prcomp() on the TRANSPOSED log-CPM matrix (samples as rows),
+##         with scale. = TRUE
+## Hint 4: assemble a data frame with PC1, PC2, and batch (from sig_meta)
+## Hint 5: plot with ggplot, mapping color = batch
+```
+
+```{r ex2a-pca-batch}
+# solution
+# prepare the data
+dge_sig <- DGEList(counts = sig_counts_filt, samples = sig_meta)
+dge_sig <- normLibSizes(dge_sig)
+logcpm_sig <- cpm(dge_sig, log = TRUE, prior.count = 2)
+
+# PCA
+pca_sig <- prcomp(t(logcpm_sig), center = TRUE, scale. = TRUE)
+pct_var_sig <- round(100 * pca_sig$sdev^2 / sum(pca_sig$sdev^2), 1)
+
+pca_sig_df <- data.frame(
+    PC1 = pca_sig$x[, 1],
+    PC2 = pca_sig$x[, 2],
+    batch = sig_meta$batch,
+    condition = sig_meta$condition
+)
+
+ggplot(pca_sig_df, aes(x = PC1, y = PC2, color = batch)) +
+    geom_point(size = 2.5) +
+    labs(x = paste0("PC1 (", pct_var_sig[1], "%)"),
+         y = paste0("PC2 (", pct_var_sig[2], "%)"),
+         title = "PCA before batch correction — coloured by batch") +
+    theme_bw()
+```
+
+"Oh no!" moment: samples cluster strongly by batch, not by condition! The batch effect dominates the first principal components.
+
+**Part B:** Make the same PCA plot, but colour by `condition` instead. Can you see any biological signal?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint: same plot, change color = condition
+```
+
+```{r ex2b-pca-condition}
+ggplot(pca_sig_df, aes(x = PC1, y = PC2, color = condition)) +
+    geom_point(size = 2.5) +
+    labs(x = paste0("PC1 (", pct_var_sig[1], "%)"),
+         y = paste0("PC2 (", pct_var_sig[2], "%)"),
+         title = "PCA before batch correction — coloured by condition") +
+    theme_bw()
+```
+
+The biological signal (control vs. mutant) is almost invisible under the batch effect. This is exactly the situation where batch correction is essential.
+
+
+## Two strategies for handling batch effects
+
+When you detect a batch effect, you have two main approaches:
+
+**Strategy A: Correct the data.** Transform the count matrix to remove batch-associated variation, then analyse the corrected data. Tools: **ComBat-seq** (for counts), `removeBatchEffect` (for log-expression). The corrected data can also be used for visualization (PCA, heatmaps).
+
+**Strategy B: Model the batch.** Don't touch the data — instead, include `batch` as a covariate in the design formula, just like we included `cell_line` in Block 1. The statistical model accounts for batch variation when testing for the condition effect.
+
+> **The golden rule: never do both.** If you correct the data with ComBat-seq *and* include batch in the design formula, you're adjusting for the same thing twice. This leads to overcorrection: you'll lose real biological signal. Pick one strategy per analysis.
+
+
+## Strategy A: ComBat-seq
+
+ComBat-seq (from the `sva` package) is designed specifically for RNA-Seq count data. It uses an empirical Bayes framework to shrink batch-effect estimates, which helps with small batches. Importantly, it preserves the integer count structure — the output is still a count matrix that can be used with standard DE tools.
+
+```{r combat-seq}
+sig_counts_corrected <- ComBat_seq(
+    counts = sig_counts_filt,
+    batch = sig_meta$batch,
+    group = sig_meta$condition
+)
+```
+
+The `group` argument tells ComBat-seq about the biological groups, so it avoids removing variation that's associated with the biology. **Always provide the group argument!** Without it, ComBat-seq might remove biological signal along with batch effects.
+
+Let's check the output:
+
+```{r combat-check}
+dim(sig_counts_corrected)
+sig_counts_corrected[1:5, 1:5]
+
+# still integer counts?
+all(sig_counts_corrected == round(sig_counts_corrected))
+```
+
+Good — the corrected matrix has the same dimensions and integer counts. Now let's visualize the correction with PCA:
+
+```{r combat-pca}
+# compute log-CPM from corrected counts
+dge_corrected <- DGEList(counts = sig_counts_corrected, samples = sig_meta)
+dge_corrected <- normLibSizes(dge_corrected)
+logcpm_corrected <- cpm(dge_corrected, log = TRUE, prior.count = 2)
+
+# PCA
+pca_corrected <- prcomp(t(logcpm_corrected), center = TRUE, scale. = TRUE)
+pct_corr <- round(100 * pca_corrected$sdev^2 / sum(pca_corrected$sdev^2), 1)
+
+pca_corr_df <- data.frame(
+    PC1 = pca_corrected$x[, 1],
+    PC2 = pca_corrected$x[, 2],
+    batch = sig_meta$batch,
+    condition = sig_meta$condition
+)
+
+ggplot(pca_corr_df, aes(x = PC1, y = PC2, color = batch)) +
+    geom_point(size = 2.5) +
+    labs(x = paste0("PC1 (", pct_corr[1], "%)"),
+         y = paste0("PC2 (", pct_corr[2], "%)"),
+         title = "PCA after ComBat-seq — coloured by batch") +
+    theme_bw()
+```
+
+The batches should now be much more intermixed. Let's also check whether the biological signal is now visible:
+
+```{r combat-pca-condition}
+ggplot(pca_corr_df, aes(x = PC1, y = PC2, color = condition)) +
+    geom_point(size = 2.5) +
+    labs(x = paste0("PC1 (", pct_corr[1], "%)"),
+         y = paste0("PC2 (", pct_corr[2], "%)"),
+         title = "PCA after ComBat-seq — coloured by condition") +
+    theme_bw()
+```
+
+
+## Strategy B: Include batch in the design formula
+
+The alternative approach: don't change the data, but tell the statistical model about the batch. This is exactly the same pattern as adding `cell_line` in Block 1.
+
+```{r batch-in-model}
+# use the UNCORRECTED counts — important!
+design_batch <- model.matrix(~ batch + condition, data = sig_meta)
+colnames(design_batch)
+```
+
+Now run the full limma-voom pipeline with this design:
+
+```{r limma-batch}
+v_batch <- voom(dge_sig, design_batch, plot = TRUE)
+fit_batch <- lmFit(v_batch, design_batch)
+fit_batch <- eBayes(fit_batch)
+
+tt_batch <- topTable(fit_batch, coef = "conditionmutant", number = Inf)
+head(tt_batch)
+
+cat("DEGs at FDR < 0.05 (batch in model):", sum(tt_batch$adj.P.Val < 0.05), "\n")
+```
+
+> **Note:** For visualization purposes (PCA, heatmaps), modelling the batch doesn't change the data, so PCA on the raw data still shows the batch effect. If you need batch-free visualizations, use `removeBatchEffect()` from limma **for plotting only** — never feed that output into a DE analysis.
+
+```{r rbe-for-viz}
+# batch-corrected expression FOR VISUALIZATION ONLY
+logcpm_rbe <- removeBatchEffect(logcpm_sig, batch = sig_meta$batch)
+
+pca_rbe <- prcomp(t(logcpm_rbe), center = TRUE, scale. = TRUE)
+pct_rbe <- round(100 * pca_rbe$sdev^2 / sum(pca_rbe$sdev^2), 1)
+
+pca_rbe_df <- data.frame(
+    PC1 = pca_rbe$x[, 1],
+    PC2 = pca_rbe$x[, 2],
+    batch = sig_meta$batch,
+    condition = sig_meta$condition
+)
+
+ggplot(pca_rbe_df, aes(x = PC1, y = PC2, color = batch, shape = condition)) +
+    geom_point(size = 2.5) +
+    labs(x = paste0("PC1 (", pct_rbe[1], "%)"),
+         y = paste0("PC2 (", pct_rbe[2], "%)"),
+         title = "PCA after removeBatchEffect (for visualization only)") +
+    theme_bw()
+```
+
+
+## Exercise 3 — Choose your strategy
+
+For each of the following mini-scenarios, decide which approach you'd recommend: **(A)** correct the data (e.g., ComBat-seq), **(B)** include batch in the model, or **(C)** neither — the batch effect can't be fixed. Discuss with your neighbour or in the chat, then we'll go through the answers together.
+
+**Scenario 1:** You have 12 samples across 2 batches. Batch 1 has 3 treated and 3 control. Batch 2 has 3 treated and 3 control. PCA shows moderate batch separation.
+
+```{r, eval=FALSE}
+## Think about it — no code needed!
+```
+
+```{r}
+## Answer: Both A and B are valid. B (model the batch) is often preferred because
+## it's simpler and doesn't transform the data. A is fine if you also
+## need batch-free data for clustering or visualization.
+```
+
+**Scenario 2:** All 6 treated samples were sequenced in January, and all 6 control samples were sequenced in June. PCA shows two tight clusters by date.
+
+```{r, eval=FALSE}
+## Think about it — no code needed!
+```
+
+```{r, eval=FALSE}
+## Answer: C — batch is completely confounded with condition.
+## Any "correction" would remove the treatment effect along with the batch.
+## You can't separate the two. The experiment needs to be redesigned.
+```
+
+**Scenario 3:** You have 3 batches. PCA shows a tiny batch effect (samples overlap heavily). The main separation is by condition.
+
+```{r, eval=FALSE}
+## Think about it — no code needed!
+```
+
+```{r}
+## Answer: C (or B if you want to be cautious). The batch effect is small
+## and may not be worth correcting. Including it in the model is safe (it
+## won't hurt if the effect is small), but correction could risk
+## removing some biological signal for little gain.
+```
+
+
+## Summary: Batch effects cheat sheet
+
+Here are the key rules to remember:
+
+1. **Always visualize first.** PCA coloured by batch is your diagnostic. If batches overlap, the effect may be minor. If they separate clearly, you need to act.
+
+2. **Check for confounding.** If batch and condition overlap completely, no statistical method can save you.
+
+3. **Two valid strategies:** (a) correct the data with ComBat-seq, then run a standard DE analysis *without* batch in the model; (b) include batch in the design formula and run DE on uncorrected data.
+
+4. **Never correct AND model.** This double-adjusts for batch and leads to overcorrection.
+
+5. **`removeBatchEffect` is for plotting, not for DE.** Use it to make clean PCA plots and heatmaps, but always run DE on either ComBat-seq-corrected counts or uncorrected counts with batch in the model.
+
+6. **Formula order matters.** Write `~ batch + condition`, not `~ condition + batch`. The convention is: nuisance variables first, variable of interest last.
+
+---
+
+# Block 3 — Importing Salmon counts into R
+
+## Closing the loop with Day 2
+
+We've spent three days analysing one count matrix. That matrix came from STAR + featureCounts, and we imported it on Day 3 with `read.delim()`. But back on Day 2 you also ran **Salmon**, which produces transcript-level abundance estimates in `quant.sf` files — and we never brought those into R.
+
+This block closes the loop. We'll use Salmon outputs for the same 8 Airway samples (pre-computed on the full genome, so the gene set is comparable to what we've been using), and we'll see that — after one extra step to aggregate transcripts into genes — they slot straight into the same limma-voom pipeline you already know. We'll then run a quick DE analysis on the Salmon-derived counts and compare it to the featureCounts results from Day 4.
+
+> **Pre-staged data.** The course environment has full-genome `quant.sf` files at `data/full_genome/salmon/<SAMPLE>/quant.sf`. These were produced exactly like the chr22 example you ran on Day 2, just on the whole transcriptome.
+
+## The two missing pieces
+
+Salmon gives us **transcript-level** estimates, but DE analysis is almost always done at **gene level** — one gene can have many transcripts, and treating them as independent units inflates the multiple-testing burden and confuses interpretation.
+
+To go from transcripts to genes we need two things:
+
+1. **A tx2gene mapping** — a two-column table linking each transcript ID to its parent gene ID. This must come from the **same GTF** that was used to build the Salmon index, otherwise the IDs won't match.
+2. **`tximport`** — a Bioconductor package that reads `quant.sf` files, applies the tx2gene mapping, and aggregates transcript estimates into gene-level counts (and TPMs).
+
+```{r tximport-libs, message=FALSE}
+library(tximport)
+```
+
+Let's load the pre-staged tx2gene table:
+
+```{r load-tx2gene}
+tx2gene <- read.csv("data/tx2gene.gencode.v49.csv")
+head(tx2gene)
+nrow(tx2gene)
+
+tx2gene$TXNAME <- sub("\\..*", "", tx2gene$TXNAME)
+tx2gene$GENEID <- sub("\\..*", "", tx2gene$GENEID)
+```
+
+The mapping has two columns: `TXNAME` (transcript ID, matching what Salmon outputs) and `GENEID` (Ensembl gene ID). One transcript maps to exactly one gene; most genes have multiple transcripts.
+
+> **How was this built?** From the GTF you used to build the Salmon index, by keeping the `transcript` features and selecting `transcript_id` and `gene_id`. I pre-staged it because parsing a full-genome GTF takes a few minutes:
+
+```{r tx2gene-build, eval=FALSE}
+library(rtracklayer)
+gtf <- rtracklayer::import("genome/gencode.v49.annotation.gtf.gz")
+tx2gene <- as.data.frame(gtf)
+tx2gene <- tx2gene[tx2gene$type == "transcript",
+                c("transcript_id", "gene_id")]
+colnames(tx2gene) <- c("TXNAME", "GENEID")
+tx2gene <- unique(tx2gene)
+```
+
+## Locate the quant.sf files
+
+```{r list-quant}
+salmon_dir <- "data/full_genome/salmon"
+files <- list.files(salmon_dir, pattern = "quant\\.sf$",
+                    recursive = TRUE, full.names = TRUE)
+names(files) <- basename(dirname(files))
+
+files
+```
+
+The vector names will become the column names of the count matrix, so getting them right here saves headache later.
+
+## Run tximport for limma-voom
+
+Salmon outputs transcript-level abundances. To feed these into limma-voom we use `countsFromAbundance = "lengthScaledTPM"`, which scales gene-level abundance back to count-like numbers in a way that **already accounts for transcript length**:
+
+```{r tximport-limma}
+txi_limma <- tximport(files,
+                      type = "salmon",
+                      tx2gene = tx2gene,
+                      countsFromAbundance = "lengthScaledTPM",
+                      ignoreTxVersion = TRUE)
+
+names(txi_limma)
+dim(txi_limma$counts)
+txi_limma$counts[1:5, 1:4]
+```
+
+Use `ignoreTxVersion = TRUE` as a defensive approach: it strips trailing version suffixes (`.1`, `.2`, ...) from transcript IDs before matching against `tx2gene`. A no-op if your IDs already align, a lifesaver when they don't.
+
+
+## A mini DE analysis on Salmon counts
+
+Let's reuse the Block 1 design (`~ cell_line + condition`) and run limma-voom on the Salmon-derived counts. Watch how little changes from the featureCounts version:
+
+```{r salmon-dgelist}
+# sanity check: do the Salmon sample names match the metadata?
+all(colnames(txi_limma$counts) %in% sample_info$sample_id)
+
+# reorder columns of the Salmon counts to match sample_info, just in case
+txi_limma$counts <- txi_limma$counts[, sample_info$sample_id]
+
+# build the DGEList from Salmon counts (same recipe as Day 4, different counts)
+dge_salmon <- DGEList(counts = txi_limma$counts, samples = sample_info)
+```
+
+```{r salmon-filter-norm}
+design_salmon <- model.matrix(~ 0 + condition, data = dge_salmon$samples)
+contr <- makeContrasts(
+    DexVsUntrt = conditiondexamethasone - conditionuntreated,
+    levels = design_salmon
+)
+
+keep <- filterByExpr(dge_salmon, design = design_salmon)
+table(keep)
+
+dge_salmon <- dge_salmon[keep, , keep.lib.sizes = FALSE]
+dge_salmon <- normLibSizes(dge_salmon, method = "TMM")
+```
+
+```{r salmon-voom, fig.width=6}
+v_salmon <- voom(dge_salmon, design_salmon, plot = TRUE)
+fit_salmon <- lmFit(v_salmon, design_salmon)
+fit_salmon <- contrasts.fit(fit_salmon, contr)
+fit_salmon <- eBayes(fit_salmon)
+
+tt_salmon <- topTable(fit_salmon, coef = "DexVsUntrt", number = Inf)
+head(tt_salmon)
+```
+
+Same recipe, same six steps. Now let's compare against the Day 4 featureCounts results (already loaded in Block 1 as `tt_day4`):
+
+```{r compare-salmon-fc}
+# DEGs from Salmon-based analysis
+n_deg_salmon <- sum(tt_salmon$adj.P.Val < 0.05)
+
+# DEGs from Day 4 (STAR+featureCounts)
+n_deg_fc_day4 <- sum(tt_day4$adj.P.Val < 0.05)
+
+cat("DEGs with Salmon:", n_deg_salmon, "\n")
+cat("DEGs with STAR+featureCounts (Day 4):", n_deg_fc_day4, "\n")
+
+# what fraction of top 200 DEGs do the two analyses share?
+top_salmon <- rownames(head(tt_salmon[order(tt_salmon$P.Value), ], 200))
+top_fc <- rownames(head(tt_day4[order(tt_day4$P.Value), ], 200))
+
+length(intersect(top_salmon, top_fc)) / 200
+```
+
+You should see strong overlap in the top genes — the two quantification pipelines tell a similar biological story, even though the exact numbers differ. The choice between STAR + featureCounts and Salmon + tximport is rarely the bottleneck of a typical RNA-Seq analysis; pick one and document your choice.
+
+## Exercise 4 — Sanity-check the tx2gene mapping
+
+Before trusting your gene-level counts, it's good practice to check that your `tx2gene` table actually covers the transcripts in your Salmon output. If many transcripts in `quant.sf` are missing from `tx2gene`, their reads are silently dropped during aggregation.
+
+Read one sample's `quant.sf` directly and answer:
+
+(a) How many transcripts does the file contain?
+(b) What fraction of those transcripts is found in `tx2gene$TXNAME`?
+(c) Look at a few unmatched transcripts (use `setdiff()` and `head()`). Do their IDs look like real transcripts, or like annotation oddities (e.g. PAR_Y suffixes, decoys, version mismatches)?
+
+```{r ex4-template, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: read one quant.sf with read.delim() — pick any file in `files`,
+##         e.g. files[1]
+## Hint 2: the transcript IDs are in the "Name" column; you need to "sanitize" them by removing the ".xx" suffix
+##         e.g. sub("\\.*", "", q$Name)
+## Hint 3: %in% returns a logical vector; mean() of a logical vector gives
+##         the fraction of TRUEs
+## Hint 4: setdiff(A, B) returns elements in A but not in B
+```
+
+```{r ex4-sanity}
+# solution
+q <- read.delim(files[1])
+q$Name <- sub("\\..*", "", q$Name)
+n_tx_total <- nrow(q)
+n_tx_in_t2g <- sum(q$Name %in% tx2gene$TXNAME)
+
+cat("Transcripts in quant.sf:", n_tx_total, "\n")
+cat("Transcripts found in tx2gene:", n_tx_in_t2g,
+    sprintf("(%.1f%%)\n", 100 * n_tx_in_t2g / n_tx_total))
+
+unmatched <- setdiff(q$Name, tx2gene$TXNAME)
+head(unmatched)
+```
+
+If the matched fraction is well below ~95%, something is off — most often a mismatch between the GTF used for `tx2gene` and the FASTA used to build the Salmon index, or a transcript-versioning issue. Catch this early; silent drops are the worst kind of bug.
+
+## Using Salmon counts with DESeq2
+
+DESeq2 has a dedicated importer that handles transcript lengths *internally*. So for DESeq2, you re-run `tximport` **without** `countsFromAbundance = "lengthScaledTPM"`, then hand the raw `txi` to `DESeqDataSetFromTximport()`. The function reads per-sample average transcript lengths from `txi$length` and uses them as gene-level offsets — so you don't pre-scale.
+
+```{r tximport-deseq2}
+txi_deseq2 <- tximport(files,
+                       type = "salmon",
+                       tx2gene = tx2gene,
+                       ignoreTxVersion = TRUE)
+```
+
+```{r deseq2-from-tximport, eval=FALSE}
+library(DESeq2)
+dds <- DESeqDataSetFromTximport(txi_deseq2,
+                                colData = sample_info,
+                                design = ~ condition)
+dds$condition <- relevel(dds$condition, ref = "untreated")
+dds <- DESeq(dds)
+res <- results(dds, name = "condition_dexamethasone_vs_untreated")
+sum(res$padj < 0.05, na.rm = TRUE)
+```
+
+> **Why two different `tximport` calls?** It comes down to where transcript-length information gets applied. For limma-voom (and edgeR), we want **count-like values that already incorporate length**, hence `lengthScaledTPM`. For DESeq2, we want **raw counts plus the lengths kept separately**, so DESeq2 can use them as offsets in its model. Mixing them up — feeding `lengthScaledTPM` counts to `DESeqDataSetFromTximport()` — would double-correct for length.
+
+## Take-home
+
+The DE pipeline doesn't care whether your counts came from STAR + featureCounts or from Salmon + tximport. What it does care about is whether transcript-length information has been correctly accounted for. Pick one path and stay on it.
+
+
+# Wrap-up
+
+Today we completed the analytical journey from simple to realistic experimental designs:
+
+1. **Block 1 — Covariates:** Adding `cell_line` to the Airway model dramatically increased our DEG count, not because we're cheating, but because the model can now separate donor noise from treatment signal. This is the power of a well-designed paired experiment.
+
+2. **Block 2 — Batch effects:** We learned to detect batch effects via PCA, and compared two strategies for handling them: data correction (ComBat-seq) and statistical modelling (batch in design formula). Both work; the key is to pick one, never both.
+
+3. **Block 3 — Salmon import:** We closed the loop with Day 2 by bringing Salmon `quant.sf` files into R. The `tximport` package, paired with a GTF-derived `tx2gene` mapping, aggregates transcript-level estimates into gene-level counts that drop straight into the same limma-voom (or DESeq2) pipeline. The one thing to keep straight is *where* transcript-length information gets applied: pre-scale with `lengthScaledTPM` for limma-voom/edgeR, or hand the raw `txi` to `DESeqDataSetFromTximport()` and let DESeq2 use the lengths as offsets internally.
+
+**Key takeaway:** Whatever upstream pipeline produced your counts (STAR + featureCounts, Salmon + tximport, or something else), the design formula remains the most important line of code in a DE analysis. Getting it right — including the right covariates, in the right order, without overcorrection — is what separates a robust analysis from a misleading one.
+
+
+## Save Day 6 results
+
+```{r save-results}
+# save the covariate-adjusted results for reference
+write.csv(tt_cov, file = "data_output/top_DEGs_limma_with_covariate.csv", row.names = TRUE)
+
+# save the batch-corrected counts for future use
+saveRDS(sig_counts_corrected, file = "data_output/signature_combat_corrected.rds")
+```
+
+
+# License
+
+Partially adapted from Lei Guo's batch effects tutorial, the UC Davis Bioinformatics Core ([Creative Commons Zero v1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/)), Software Carpentry, and the Harvard Chan Bioinformatics Core ([Creative Commons Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/)).

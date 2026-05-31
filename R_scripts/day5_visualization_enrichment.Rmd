@@ -1,0 +1,906 @@
+---
+title: "Physalia Courses: RNA-Seq for Beginners - Visualization & Biological Interpretation"
+date: "May, 2026"
+output: 
+  html_document:
+    theme: readable
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, echo=F, warning=F, message=F}
+library(ggplot2)
+library(ggrepel)
+library(pheatmap)
+library(patchwork)
+library(RColorBrewer)
+library(clusterProfiler)
+library(enrichplot)
+library(org.Hs.eg.db)
+knitr::opts_chunk$set(tidy.opts=list(width.cutoff=60), tidy=TRUE, warning=FALSE)
+```
+
+
+# Day 5: Publication-ready figures & biological interpretation
+
+Over the past two days we imported RNA-Seq data into R, explored normalization, and ran differential expression analysis with limma-voom and DESeq2. We now have lists of differentially expressed genes. A gene list alone doesn't tell a biological story, though. Today we'll learn how to:
+
+1. **Visualize DE results** using `ggplot2`. Building volcano plots, MA plots, and heatmaps from scratch.
+2. **Compose multi-panel figures** suitable for publications and presentations.
+3. **Interpret DE results biologically** using functional enrichment analysis (GO, KEGG, GSEA).
+
+By the end of this session you'll have a reproducible script that goes from a results table to a complete figure panel and a set of enriched pathways (the kind of output that would go into a paper or a thesis chapter).
+
+
+## Load the Day 4 results
+
+We start by loading the bundle of objects we saved at the end of Day 4. This contains the limma-voom and DESeq2 results, the normalized expression matrix, sample metadata, and the filtered DGEList.
+
+```{r load-data}
+day4 <- readRDS("data_output/day4_results.rds")
+
+# unpack into convenient names
+tt <- day4$limma_tt  # limma-voom topTable (all genes, annotated)
+res_df <- day4$deseq2_res  # DESeq2 results data frame
+logcpm <- day4$logcpm  # voom log2-CPM matrix (genes × samples)
+sample_info <- day4$sample_info  # sample metadata
+dge <- day4$dge  # filtered DGEList
+```
+
+Quick sanity check: how many genes, how many samples? What's in the `tt` object?
+
+```{r sanity}
+dim(logcpm)
+head(tt[, c("symbol", "logFC", "AveExpr", "adj.P.Val")], 5)
+```
+
+Everything is in place. Let's also make sure our output directory exist:
+
+```{r dirs}
+dir.create("fig_output", showWarnings = FALSE)
+```
+
+
+# Block 1 — ggplot2 crash course for RNA-Seq
+
+On Days 3 and 4 we used base R plotting (`plot()`, `heatmap()`, `stripchart()`) for quick diagnostics. Those are fine for exploration, but when it comes to figures you'll put in a paper, a poster, or a presentation, `ggplot2` is the tool of choice. It produces cleaner plots, makes customization systematic rather than ad-hoc, and, most importantly, is *reproducible*: the code *is* the figure specification.
+
+If you have some experience with ggplot2 from the pre-course material, this section will feel like a focused refresher. If it's new, don't worry: we'll build up from the basics.
+
+
+## The grammar of graphics in a nutshell
+
+`ggplot2` is built on a simple idea: every plot is made from the same building blocks.
+
+1. **Data**: a data frame containing the variables you want to plot.
+2. **Aesthetics** (`aes()`): the mapping between variables and visual properties; which variable goes on the x-axis, which on the y-axis, which determines the color, etc.
+3. **Geometries** (`geom_*()`): the type of visual mark; points, bars, lines, histograms, etc.
+4. **Extras**: labels, themes, scales, facets; everything that refines the appearance.
+
+You build a plot by adding these components as layers with the `+` operator:
+
+```{r, eval=FALSE}
+ggplot(data = my_data, mapping = aes(x = var1, y = var2)) +
+    geom_point() +
+    labs(title = "My title", x = "X label", y = "Y label") +
+    theme_bw()
+```
+
+Let's see this in action with our actual DE data.
+
+
+## Example 1 — Histogram of fold changes
+
+The simplest question we can ask about our DE results: what does the overall distribution of fold changes look like? Are most genes unchanged? Is there a bias toward up- or down-regulation?
+
+```{r hist-logfc}
+ggplot(tt, aes(x = logFC)) +
+    geom_histogram(bins = 50, fill = "steelblue", color = "grey30") +
+    labs(x = "log2 fold change (dex vs untreated)",
+         y = "Number of genes",
+         title = "Distribution of fold changes") +
+    theme_bw()
+```
+
+The distribution should be centered near zero (most genes don't change), with tails extending in both directions (genes that do change). If the histogram were shifted far from zero, we'd worry about a normalization problem.
+
+Notice how we built this plot in layers: `ggplot()` set the data and x-axis mapping, `geom_histogram()` chose the visual representation, and `labs()` and `theme_bw()` cleaned up the appearance.
+
+
+## Example 2 — Scatterplot: limma vs DESeq2 fold changes
+
+Yesterday we compared fold changes between limma-voom and DESeq2 using base R `plot()`. Let's rebuild that comparison with ggplot2, and see how much more we can communicate.
+
+```{r scatter-compare}
+# comparison data frame
+comp <- merge(
+    data.frame(ensembl_id = tt$ensembl_id, logFC_limma = tt$logFC,
+               padj_limma = tt$adj.P.Val),
+    data.frame(ensembl_id = res_df$ensembl_id, logFC_deseq = res_df$log2FoldChange,
+               padj_deseq = res_df$padj),
+    by = "ensembl_id"
+)
+comp <- comp[complete.cases(comp), ]
+
+ggplot(comp, aes(x = logFC_limma, y = logFC_deseq)) +
+    geom_point(size = 0.3, alpha = 0.3) +
+    geom_abline(intercept = 0, slope = 1, color = "red", linetype = "dashed") +
+    labs(x = "logFC (limma-voom)",
+         y = "log2FoldChange (DESeq2)",
+         title = "Fold change agreement between methods") +
+    theme_bw()
+```
+
+The tight correlation along the diagonal confirms that both methods agree on the direction and magnitude of expression changes.
+
+
+## Example 3 — Per-gene strip plot
+
+On Day 4 we used base R `stripchart()` to look at a single gene's expression across conditions, and we deliberately avoided boxplots: with only 4 samples per group, quartiles are nearly meaningless and a boxplot would give a false sense of distributional knowledge. That reasoning still holds. So here we'll replicate the same honest visualization with ggplot2, using `geom_jitter()`.
+
+To plot a single gene with ggplot2, we need a *long-format* data frame with columns for expression, condition, and any other variables we want to map.
+
+```{r strip-gene}
+# top gene from the limma results
+top_gene <- rownames(tt)[1]
+top_symbol <- tt$symbol[1]
+
+# build a small data frame for this gene
+gene_df <- data.frame(
+    expression = logcpm[top_gene, ],
+    condition  = sample_info$condition,
+    cell_line  = sample_info$cell_line
+)
+
+ggplot(gene_df, aes(x = condition, y = expression, color = condition)) +
+    geom_jitter(width = 0.15, size = 3) +
+    stat_summary(fun = mean, geom = "crossbar", width = 0.3,
+                 color = "black", linewidth = 0.4) +
+    labs(x = "Condition",
+         y = "log2-CPM",
+         title = paste0("Expression of ", top_symbol, " (", top_gene, ")")) +
+    theme_bw() +
+    theme(legend.position = "none")
+```
+
+Every sample is visible as an individual point, which is the honest choice at n = 4. The crossbar overlay shows the group mean, giving a visual anchor without implying a distribution we can't estimate. Notice how we used `stat_summary()` as a separate layer: ggplot2 makes it easy to combine raw data and summary statistics in the same plot.
+
+We can also map additional information to the points. For example, coloring or shaping by `cell_line` reveals whether within-group variability is partly driven by the donor:
+
+```{r strip-gene-cell}
+ggplot(gene_df, aes(x = condition, y = expression)) +
+    geom_jitter(width = 0.15, size = 3, aes(color = condition, shape=cell_line)) +
+    stat_summary(fun = mean, geom = "crossbar", width = 0.3,
+    color = "black", linewidth = 0.4) +
+    labs(x = "Condition",
+         y = "log2-CPM",
+         title = paste0("Expression of ", top_symbol),
+         shape = "Cell line") +
+    theme_bw()
+```
+
+> **Rule of thumb:** use strip/jitter plots when you have fewer than ~8–10 observations per group. Save boxplots for situations where each group has enough data points for the quartiles to be meaningful. We'll see exactly that situation next.
+
+
+## Example 4 — Boxplots done right: per-sample expression distributions
+
+Boxplots *are* a great tool, when applied to data with enough points. A natural use case in RNA-Seq is comparing the distribution of expression values *across samples*: each sample has thousands of genes, so quartiles are well-estimated and the boxplot communicates real information.
+
+This is the classic "library distribution" QC plot. Let's build it with ggplot2.
+
+First, we need to reshape our expression matrix from wide format (genes × samples) to long format (one row per gene–sample pair):
+
+```{r boxplot-persample-prep}
+# reshape logcpm to long format
+logcpm_long <- data.frame(
+    expression = as.vector(logcpm),
+    sample     = rep(colnames(logcpm), each = nrow(logcpm)),
+    stringsAsFactors = FALSE
+)
+
+# add condition from sample_info
+logcpm_long$condition <- sample_info$condition[match(logcpm_long$sample, rownames(sample_info))]
+```
+
+```{r boxplot-persample, fig.width=8}
+ggplot(logcpm_long, aes(x = sample, y = expression, fill = condition)) +
+    geom_boxplot(outlier.size = 0.2, outlier.alpha = 0.1) +
+    labs(x = "Sample",
+         y = "log2-CPM",
+         title = "Per-sample expression distributions",
+         fill = "Condition") +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+With thousands of genes per box, the quartiles, whiskers, and outliers all carry genuine information. You can immediately see whether all samples have similar distributions (good) or whether some are shifted or compressed (potential QC problem).
+
+We can layer a violin plot underneath the boxes to show the full shape of the distribution, which is something a boxplot alone hides:
+
+```{r violin-persample, fig.width=8}
+ggplot(logcpm_long, aes(x = sample, y = expression, fill = condition)) +
+    geom_violin(alpha = 0.3, color = NA) +
+    geom_boxplot(width = 0.2, outlier.size = 0.2, outlier.alpha = 0.1) +
+    labs(x = "Sample",
+         y = "log2-CPM",
+         title = "Per-sample expression distributions",
+         fill = "Condition") +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+The violin reveals the bimodal shape typical of RNA-Seq data: a peak near zero (unexpressed/low-expression genes) and a broader peak of expressed genes. This is a detail the boxplot completely hides and a good reminder that no single plot type tells the whole story.
+
+
+## Themes and customization
+
+ggplot2 comes with several built-in themes. `theme_bw()` (white background, thin borders) and `theme_minimal()` (no box around the plot) are the most popular for publications. You can further customize any element (font sizes, axis text color, grid lines, legend position) using the `theme()` function.
+
+```{r themes-demo}
+# a clean "publication-ready" base that we'll reuse throughout the day
+theme_pub <- theme_bw() +
+    theme(
+        text = element_text(size = 12),
+        plot.title = element_text(size = 14, face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.position = "bottom"
+    )
+```
+
+We'll use `theme_pub` in the figures we build next. Feel free to tweak it to your taste.
+
+
+## Hands-on 1 — Per-gene expression plots (~15 min)
+
+Pick **two genes** from the significant DE list (e.g., two with the largest absolute log fold change, or two that interest you biologically). For each gene, create a strip plot of log2-CPM expression by condition.
+
+Requirements:
+
+- Use `geom_jitter()` and `stat_summary()` (for the group mean).
+- Add meaningful axis labels and a title that includes the gene symbol.
+- Apply `theme_pub` (or any theme you prefer).
+
+**Bonus:** Map `cell_line` to the shape aesthetic. Does the cell line of origin explain some of the within-group variability?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+##
+## Hint 1: to find genes with the largest |logFC|, try:
+##   tt_sig <- tt[tt$adj.P.Val < 0.05, ]
+##   tt_sig[order(-abs(tt_sig$logFC)), ][1:5, c("symbol", "logFC")]
+##
+## Hint 2: to build the data frame for a given gene, follow the same
+##   pattern as Example 3:
+##     gene_df <- data.frame(
+##         expression = logcpm["ENSG...", ],
+##         condition  = sample_info$condition,
+##         cell_line  = sample_info$cell_line
+##     )
+##
+## Hint 3: for the bonus, add aes(shape = cell_line) inside geom_jitter()
+```
+
+```{r handson1-solution}
+# find two genes with largest absolute fold change
+tt_sig <- tt[tt$adj.P.Val < 0.05, ]
+top2 <- tt_sig[order(-abs(tt_sig$logFC)), ][1:2, ]
+
+# gene 1
+g1_id  <- rownames(top2)[1]
+g1_sym <- top2$symbol[1]
+
+g1_df <- data.frame(
+    expression = logcpm[g1_id, ],
+    condition  = sample_info$condition,
+    cell_line  = sample_info$cell_line
+)
+
+p1 <- ggplot(g1_df, aes(x = condition, y = expression, color = condition)) +
+    geom_jitter(aes(shape = cell_line), width = 0.15, size = 3) +
+    stat_summary(fun = mean, geom = "crossbar", width = 0.3,
+                 color = "black", linewidth = 0.4) +
+    labs(x = "Condition", y = "log2-CPM",
+         title = paste0(g1_sym, " (", g1_id, ")"),
+         shape = "Cell line") +
+    theme_pub +
+    theme(legend.position = "right")
+
+p1
+
+# gene 2
+g2_id  <- rownames(top2)[2]
+g2_sym <- top2$symbol[2]
+
+g2_df <- data.frame(
+    expression = logcpm[g2_id, ],
+    condition  = sample_info$condition,
+    cell_line  = sample_info$cell_line
+)
+
+p2 <- ggplot(g2_df, aes(x = condition, y = expression, color = condition)) +
+    geom_jitter(aes(shape = cell_line), width = 0.15, size = 3) +
+    stat_summary(fun = mean, geom = "crossbar", width = 0.3,
+                 color = "black", linewidth = 0.4) +
+    labs(x = "Condition", y = "log2-CPM",
+         title = paste0(g2_sym, " (", g2_id, ")"),
+         shape = "Cell line") +
+    theme_pub +
+    theme(legend.position = "right")
+
+p2
+```
+
+
+---
+
+# Block 2 — Publication-quality DE figures
+
+Now that we know how ggplot2 works, let's build the figures you'll actually put in a paper. We'll construct three classic RNA-Seq plots: a volcano plot, an MA plot, and a heatmap; then we'll combine them into a multi-panel figure.
+
+## Volcano plot
+
+The volcano plot is probably the most recognizable figure in any DE paper. It shows statistical significance (−log10 adjusted p-value) on the y-axis versus biological effect size (log2 fold change) on the x-axis. The most interesting genes — large fold change *and* high statistical significance — sit in the upper-left and upper-right corners.
+
+We'll build it step by step.
+
+### Step 1: classify each gene
+
+First, let's add a column that labels every gene as "Up", "Down", or "NS" (not significant). We'll use a combined threshold: adjusted p-value < 0.05 *and* absolute log2 fold change > 1.
+
+```{r volcano-classify}
+tt$de_status <- "NS"
+tt$de_status[tt$adj.P.Val < 0.05 & tt$logFC > 1]  <- "Up"
+tt$de_status[tt$adj.P.Val < 0.05 & tt$logFC < -1] <- "Down"
+
+table(tt$de_status)
+```
+
+### Step 2: basic volcano
+
+```{r volcano-basic}
+ggplot(tt, aes(x = logFC, y = -log10(adj.P.Val), color = de_status)) +
+    geom_point(size = 0.5, alpha = 0.5) +
+    theme_pub
+```
+
+It works, but the default colors aren't great and there are no reference lines. Let's fix that.
+
+### Step 3: add threshold lines and custom colors
+
+```{r volcano-polished}
+volcano <- ggplot(tt, aes(x = logFC, y = -log10(adj.P.Val), color = de_status)) +
+    geom_point(size = 0.6, alpha = 0.5) +
+    scale_color_manual(
+        values = c("Down" = "royalblue3", "NS" = "grey70", "Up" = "firebrick3"),
+        labels = c(
+            "Down" = paste0("Down (", sum(tt$de_status == "Down"), ")"),
+            "NS"   = paste0("NS (", sum(tt$de_status == "NS"), ")"),
+            "Up"   = paste0("Up (", sum(tt$de_status == "Up"), ")")
+        )
+    ) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey40") +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey40") +
+    labs(x = expression(log[2]~"fold change"),
+         y = expression(-log[10]~"adjusted p-value"),
+         color = "DE status",
+         title = "Dexamethasone vs Untreated") +
+    theme_pub
+
+volcano
+```
+
+### Step 4: label top genes
+
+To identify the most interesting hits, we label the top 10 genes (by adjusted p-value) using `ggrepel::geom_text_repel()`, which automatically positions labels to avoid overlaps.
+
+```{r volcano-labels}
+# top 10 genes by significance
+top10 <- head(tt[order(tt$adj.P.Val), ], 10)
+
+volcano_labeled <- volcano +
+    geom_text_repel(
+        data = top10,
+        aes(label = symbol),
+        size = 3,
+        color = "black",
+        max.overlaps = 20,
+        box.padding = 0.5,
+        segment.color = "grey50"
+    )
+
+volcano_labeled
+```
+
+This is a publication-ready volcano plot. Every element was added deliberately. Since everything is code, you can reproduce it exactly or tweak any detail.
+
+> **Quick alternative.** The Bioconductor package `EnhancedVolcano` can produce a volcano plot in a single function call. It's handy for quick exploration, but building the plot yourself with ggplot2 gives you full control over every visual detail, which is what you want for a figure in a paper.
+
+
+## MA plot
+
+The MA plot shows log fold change (M) versus average expression (A). It highlights whether fold changes are evenly distributed across the expression range.
+
+```{r ma-plot}
+ma_plot <- ggplot(tt, aes(x = AveExpr, y = logFC, color = de_status)) +
+    geom_point(size = 0.5, alpha = 0.4) +
+    scale_color_manual(
+        values = c("Down" = "royalblue3", "NS" = "grey70", "Up" = "firebrick3")
+    ) +
+    geom_hline(yintercept = 0, color = "black", linewidth = 0.3) +
+    labs(x = "Average log2 expression",
+         y = expression(log[2]~"fold change"),
+         color = "DE status",
+         title = "Dexamethasone vs Untreated") +
+    theme_pub
+
+ma_plot
+```
+
+**What to look for:** significant genes should be scattered evenly above and below the zero line across the full expression range. If you see significant genes concentrated only at low expression levels, it may indicate an issue with the variance modelling or filtering.
+
+
+## Heatmap of top DEGs
+
+A heatmap of the most significant genes shows how their expression patterns differ across samples. We use `pheatmap()`, which handles clustering and annotation automatically.
+
+```{r heatmap-prep}
+# select the top 30 DEGs
+top30 <- head(tt[order(tt$adj.P.Val), ], 30)
+top30_ids <- rownames(top30)
+
+# extract their log2-CPM values
+mat <- logcpm[top30_ids, ]
+
+# use gene symbols as row names (where available)
+rownames(mat) <- ifelse(is.na(top30$symbol), top30$ensembl_id, top30$symbol)
+```
+
+```{r heatmap-annot}
+# annotation data frame for the columns (=samples)
+annot_col <- data.frame(
+    Condition = sample_info$condition,
+    Cell_line = sample_info$cell_line,
+    row.names = colnames(mat)
+)
+
+# custom annotation colors  
+annot_colors <- list(
+    Condition = c(untreated = "#E69F00", dexamethasone = "#56B4E9"),
+    Cell_line = setNames(brewer.pal(4, "Set2"),
+                         levels(factor(sample_info$cell_line)))
+)
+```
+
+```{r heatmap-draw, fig.height=8, fig.width=6}
+pheatmap(mat,
+         scale = "row", # Z-score per gene
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         show_colnames = TRUE,
+         annotation_col = annot_col,
+         annotation_colors = annot_colors,
+         color = colorRampPalette(c("navy", "white", "firebrick3"))(100),
+         fontsize_row = 8,
+         fontsize_col = 9,
+         border_color = NA,
+         main = "Top 30 DEGs - Z-score of log2-CPM")
+```
+
+**A note on Z-scores.** The `scale = "row"` argument transforms each gene (row) to have mean = 0 and standard deviation = 1. This means the colors represent *relative* differences across samples, not absolute expression levels. Clustering is performed *before* scaling, so the dendrogram reflects the actual expression distances.
+
+
+## Multi-panel figure with patchwork
+
+For a publication, you often need to combine several plots into a single figure. The `patchwork` package makes this easy: the `|` operator places plots side by side, and `/` stacks them vertically.
+
+```{r multipanel, fig.width=12, fig.height=5}
+volcano_labeled | ma_plot
+```
+
+For more complex layouts, use `plot_layout()`:
+
+```{r multipanel-layout, fig.width=12, fig.height=5}
+(volcano_labeled | ma_plot) +
+    plot_annotation(tag_levels = "A") +  # adds "A", "B" labels
+    plot_layout(guides = "collect") &  # shared legend
+    theme(legend.position="bottom")  # & applies to ALL subplots
+```
+
+Note the `&` operator: in patchwork, `&` applies a theme modification to *all* subplots in the composition, while `+` only affects the last one. This is essential for `guides = "collect"` to work well: without `&`, the collected legend appears on the side and compresses the panels.
+
+> Unfortunately, `pheatmap` output doesn't play nicely with patchwork (it uses `grid` graphics, not ggplot2). If you need the heatmap in a composite figure, use `ggsave()` on each panel separately, then assemble in a vector graphics editor (Inkscape, Illustrator) or with the `cowplot` package.
+
+
+## Exporting publication-quality figures
+
+Never use the "Export" button in RStudio's Plots pane! It gives you low resolution and no reproducibility. Always use `ggsave()`.
+
+```{r ggsave-examples}
+# save as high-res PNG
+ggsave("fig_output/volcano_dex_vs_untrt.png",
+       volcano_labeled,
+       width = 7, height = 5, dpi = 300)
+
+# save as PDF (vector format)
+ggsave("fig_output/volcano_dex_vs_untrt.pdf",
+       volcano_labeled,
+       width = 7, height = 5)
+
+# save the composite figure
+ggsave("fig_output/volcano_ma_panel.png",
+       volcano_labeled | ma_plot,
+       width = 14, height = 5, dpi = 300)
+```
+
+A few guidelines on file formats:
+
+- **PDF** for journal submissions and presentations (vector graphics, scales to any size).
+- **PNG** at 300 dpi for posters or when a raster format is required.
+- **SVG** if you want to edit individual elements later in a vector editor like Inkscape.
+
+
+## Hands-on 2 — Build a DESeq2 volcano plot (~15 min)
+
+Using the **DESeq2** results (`res_df`), build your own volcano plot. Highlight genes with |log2FC| > 1 and adjusted p-value < 0.01 in red (up) and blue (down). Label the top 5 genes by adjusted p-value. Save the plot as a PNG at 300 dpi.
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+##
+## Hint 1: the DESeq2 column names differ from limma:
+##   - log2FoldChange (not logFC)
+##   - padj (not adj.P.Val)
+##   - you'll need to strip version numbers from rownames to get ensembl_id
+##     (already done: res_df$ensembl_id)
+##
+## Hint 2: add gene symbols using mapIds():
+##   res_df$symbol <- mapIds(org.Hs.eg.db, keys = res_df$ensembl_id,
+##                           column = "SYMBOL", keytype = "ENSEMBL",
+##                           multiVals = "first")
+##
+## Hint 3: follow the same 4-step recipe we just used:
+##   classify → basic plot → refine colors/lines → label top genes
+##
+## Hint 4: save with ggsave("fig_output/volcano_deseq2.png", width=7, height=5, dpi=300)
+```
+
+```{r handson2-solution}
+# add gene symbols to DESeq2 results
+res_df$symbol <- mapIds(org.Hs.eg.db,
+                        keys = res_df$ensembl_id,
+                        column = "SYMBOL",
+                        keytype = "ENSEMBL",
+                        multiVals = "first")
+
+# classify genes as Up/Down/NS (this time using stricter threshold: padj < 0.01)
+res_df$de_status <- "NS"
+res_df$de_status[!is.na(res_df$padj) & res_df$padj < 0.01 &
+                     res_df$log2FoldChange > 1] <- "Up"
+res_df$de_status[!is.na(res_df$padj) & res_df$padj < 0.01 &
+                     res_df$log2FoldChange < -1] <- "Down"
+
+# top 5 genes by significance
+top5_deseq <- head(res_df[order(res_df$padj), ], 5)
+
+# volcano
+volcano_deseq <- ggplot(res_df, aes(x = log2FoldChange, y = -log10(padj),
+                                    color = de_status)) +
+    geom_point(size = 0.6, alpha = 0.5) +
+    scale_color_manual(values = c("Down" = "royalblue3", "NS" = "grey70",
+                                  "Up" = "firebrick3")) +
+    geom_hline(yintercept = -log10(0.01), linetype = "dashed", color = "grey40") +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey40") +
+    geom_text_repel(data = top5_deseq, aes(label = symbol),
+                    size = 3, color = "black", max.overlaps = 20) +
+    labs(x = expression(log[2]~"fold change"),
+         y = expression(-log[10]~"adjusted p-value"),
+         color = "DE status",
+         title = "DESeq2: Dexamethasone vs Untreated") +
+    theme_pub
+
+volcano_deseq
+
+ggsave("fig_output/volcano_deseq2.png", volcano_deseq, width = 7, height = 5, dpi = 300)
+```
+
+
+---
+
+# Block 3 — Functional enrichment analysis
+
+We now have lists of differentially expressed genes, but what do they *mean* biologically? A long list of gene symbols doesn't immediately tell you which pathways or cellular processes are affected by dexamethasone.
+
+**Enrichment analysis** bridges this gap by asking: do the genes that change share common biological functions more often than expected by chance?
+
+We'll cover two complementary approaches:
+
+- **Over-representation analysis (ORA)**: given a list of DE genes, are certain categories over-represented?
+- **Gene set enrichment analysis (GSEA)**: using *all* genes ranked by their DE statistic, do members of a gene set cluster at the top or bottom of the ranked list?
+
+
+## The idea behind ORA
+
+ORA relies on the hypergeometric distribution. The intuition is a marble-drawing problem:
+
+Imagine a bag containing $N$ marbles (= all genes tested). Some of them, $K$, are green (= annotated with a GO term of interest). You draw $n$ marbles (= your DE genes) and count how many are green ($k$). If you drew more green marbles than expected by chance, that GO term is enriched.
+
+The probability of observing $k$ or more green marbles by chance is:
+
+$$ p = 1 - \sum_{i = 0}^{k - 1} \frac{\binom{K}{i} \binom{N-K}{n-i}}{\binom{N}{n}} $$
+
+**Concrete example:** suppose you tested $N = 15{,}000$ genes. Of those, $K = 200$ are annotated with "response to glucocorticoid". Your DE list contains $n = 500$ genes, of which $k = 25$ are in that GO term. Under random chance you'd expect about $500 \times 200 / 15{,}000 \approx 7$. Observing 25 is highly unlikely by chance - therefore, the term is enriched.
+
+In practice, `clusterProfiler` performs this test for every GO term (or KEGG pathway) simultaneously and adjusts for multiple testing.
+
+
+## ORA with clusterProfiler: Gene Ontology
+
+We need three ingredients:
+
+1. A list of DE genes (their Ensembl IDs).
+2. The background universe (all genes that were tested).
+3. An annotation database (`org.Hs.eg.db` for human).
+
+```{r ora-prep}
+# DE genes: FDR < 0.05
+de_genes <- tt$ensembl_id[tt$adj.P.Val < 0.05]
+length(de_genes)
+
+# background: all genes tested
+gene_universe <- tt$ensembl_id
+length(gene_universe)
+```
+
+Now we run `enrichGO()` on the Biological Process (BP) ontology:
+
+```{r ora-go-bp, message=FALSE}
+go_bp <- enrichGO(
+    gene = de_genes,
+    universe = gene_universe,
+    OrgDb = org.Hs.eg.db,
+    keyType = "ENSEMBL",
+    ont = "BP",
+    pAdjustMethod = "BH",
+    pvalueCutoff = 0.05,
+    readable = TRUE   # converts Ensembl IDs to gene symbols in the output
+)
+```
+
+Let's look at the top enriched terms:
+
+```{r ora-results}
+head(as.data.frame(go_bp)[, c("Description", "GeneRatio", "BgRatio", "p.adjust")], 10)
+```
+
+**Reading the output:**
+
+- **Description**: the GO term name.
+- **GeneRatio**: fraction of your DE genes annotated with this term (e.g., "25/500").
+- **BgRatio**: fraction of universe genes annotated with this term (e.g., "200/15000").
+- **p.adjust**: BH-corrected p-value.
+
+Given that dexamethasone is a glucocorticoid anti-inflammatory drug, we'd expect to see terms related to immune response, inflammatory signaling, and glucocorticoid response among the top hits.
+
+
+## Visualizing ORA results
+
+`clusterProfiler` and its companion package `enrichplot` provide several plotting functions. Since their output is a ggplot2 object, you can add layers or customize them just like any other ggplot.
+
+**Bar plot:** shows the number of DE genes per term, colored by adjusted p-value.
+
+```{r ora-barplot, fig.height=6}
+barplot(go_bp, showCategory = 15) +
+    labs(title = "GO Biological Process - ORA") +
+    theme_pub
+```
+
+**Dot plot:** encodes an additional dimension (gene ratio) as dot size.
+
+```{r ora-dotplot, fig.height=6}
+dotplot(go_bp, showCategory = 15) +
+    labs(title = "GO Biological Process - ORA") +
+    theme_pub
+```
+
+
+## KEGG pathway ORA
+
+KEGG pathways provide a complementary view: less granular than GO, but organized around well-curated metabolic and signaling pathways.
+
+`enrichKEGG()` requires Entrez gene IDs, so we first convert our Ensembl IDs using `bitr()`:
+
+```{r kegg-convert, message=FALSE}
+# convert Ensembl IDs to Entrez IDs
+id_map <- bitr(de_genes,
+               fromType = "ENSEMBL",
+               toType = "ENTREZID",
+               OrgDb = org.Hs.eg.db)
+
+# some IDs won't map: that's normal
+head(id_map)
+nrow(id_map)
+```
+
+```{r kegg-ora, message=FALSE}
+kegg_res <- enrichKEGG(gene = id_map$ENTREZID,
+                       organism = "hsa",  # human
+                       pvalueCutoff = 0.05)
+```
+
+```{r kegg-results}
+head(as.data.frame(kegg_res)[, c("Description", "GeneRatio", "p.adjust")], 10)
+```
+
+```{r kegg-dotplot, fig.height=5}
+dotplot(kegg_res, showCategory = 15) +
+    labs(title = "KEGG Pathway - ORA") +
+    theme_pub
+```
+
+
+## Gene Set Enrichment Analysis (GSEA)
+
+ORA has a limitation: it requires you to draw a hard line between "DE" and "not DE" genes. Genes just below the significance threshold are discarded, even though they might carry biological signal.
+
+GSEA avoids this problem by using *all* genes, ranked by a continuous statistic. It asks: do the members of a gene set tend to cluster at the top (or bottom) of the ranked list, more than expected by chance?
+
+The key output is the **Normalized Enrichment Score (NES)**:
+
+- Positive NES: genes in the set are enriched among upregulated genes.
+- Negative NES: genes in the set are enriched among downregulated genes.
+
+For the ranking statistic, we use the limma moderated t-statistic (`tt$t`), which captures both magnitude and significance of each gene's change. Using a signed statistic preserves directionality: we can distinguish between gene sets that are upregulated vs downregulated by dexamethasone.
+
+```{r gsea-prep}
+# build a named numeric vector: names = Ensembl IDs, values = t-statistic
+gene_ranking <- tt$t
+names(gene_ranking) <- tt$ensembl_id
+
+# sort in decreasing order (most upregulated genes at the top)
+gene_ranking <- sort(gene_ranking, decreasing = TRUE)
+
+# quick check
+head(gene_ranking)
+tail(gene_ranking)
+```
+
+```{r gsea-run, message=FALSE}
+gsea_bp <- gseGO(geneList = gene_ranking,
+                 OrgDb = org.Hs.eg.db,
+                 keyType = "ENSEMBL",
+                 ont = "BP",
+                 minGSSize = 15,
+                 maxGSSize = 500,
+                 pvalueCutoff = 0.05)
+```
+
+```{r gsea-results}
+gsea_df <- as.data.frame(gsea_bp)
+head(gsea_df[order(gsea_df$p.adjust), c("Description", "NES", "p.adjust")], 10)
+```
+
+### GSEA visualization: the running-score plot
+
+The classic GSEA visualization shows how the enrichment score accumulates as we walk down the ranked list. Genes in the set that appear at the top of the list push the score up; those at the bottom push it down.
+
+```{r gsea-plot, fig.height=5}
+# most significant term
+top_term_id <- gsea_df$ID[which.min(gsea_df$p.adjust)]
+
+gseaplot2(gsea_bp, geneSetID = top_term_id, title = gsea_df$Description[which.min(gsea_df$p.adjust)])
+```
+
+The running-score plot has three panels:
+
+1. **Top**: the enrichment score curve - a peak far from zero indicates strong enrichment.
+2. **Middle**: tick marks showing where the gene set members fall in the ranked list.
+3. **Bottom**: the ranked metric (t-statistic) across all genes.
+
+### GSEA dot plot
+
+```{r gsea-dotplot, fig.height=6}
+dotplot(gsea_bp, showCategory = 15) +
+    labs(title = "GO Biological Process - GSEA") +
+    theme_pub
+```
+
+
+## Connecting the results to the biology
+
+Let's step back and think about what dexamethasone does. It's a synthetic glucocorticoid: a powerful anti-inflammatory and immunosuppressive drug. The Airway dataset (Himes et al., 2014) treated human airway smooth muscle cells with dexamethasone and measured the transcriptional response.
+
+Biologically, we'd expect to see:
+
+- **Upregulation** of anti-inflammatory genes, glucocorticoid-responsive transcription factors, and genes involved in smooth muscle relaxation.
+- **Downregulation** of pro-inflammatory cytokines, NF-κB targets, and genes involved in cell proliferation.
+
+Look at your enrichment results: do you see GO terms or KEGG pathways consistent with these expectations? Some things to look for: "response to glucocorticoid", "inflammatory response", "cytokine signaling", "NF-kappa B signaling", "regulation of smooth muscle cell proliferation".
+
+
+## Hands-on 3 — Enrichment analysis practice (~15 min)
+
+**Part A:** Run an ORA on Gene Ontology **Cellular Component** (`ont = "CC"`) using the significant **limma** genes (reuse `de_genes` and `gene_universe`). Visualize the top 15 enriched terms as a dot plot.
+
+**Part B:** Run an ORA on Gene Ontology **Molecular Function** (`ont = "MF"`) using the significant **DESeq2** genes instead. You'll need to define a new gene list and universe from `res_df`. Visualize the top 15 enriched terms as a dot plot. Do the MF results complement the BP results we obtained earlier?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+##
+## Part A hints:
+##   - reuse de_genes and gene_universe from earlier
+##   - change ont = "BP" to ont = "CC" in the enrichGO() call
+##   - use dotplot(..., showCategory = 15)
+##
+## Part B hints:
+##   - define DESeq2 DE genes from res_df; remember to remove rows with missing padj (NA), since DESeq2 may produce NAs for filtered genes
+##       res_df$ensembl_id[!is.na(res_df$padj) & res_df$padj < 0.05]
+##   - define the universe from res_df, again excluding rows with missing padj
+##   - then call enrichGO() with ont = "MF" and these new inputs
+```
+
+```{r handson3a-solution, message=FALSE}
+# Part A: ORA on Cellular Component using limma genes
+go_cc <- enrichGO(gene = de_genes,
+                  universe = gene_universe,
+                  OrgDb = org.Hs.eg.db,
+                  keyType = "ENSEMBL",
+                  ont = "CC",
+                  pAdjustMethod = "BH",
+                  pvalueCutoff = 0.05,
+                  readable = TRUE)
+
+dotplot(go_cc, showCategory = 15) +
+    labs(title = "GO Cellular Component - ORA (limma genes)") +
+    theme_pub
+```
+
+```{r handson3b-solution, message=FALSE}
+# Part B: ORA on Molecular Function using DESeq2 genes
+de_genes_deseq  <- res_df$ensembl_id[!is.na(res_df$padj) & res_df$padj < 0.05]
+universe_deseq  <- res_df$ensembl_id[!is.na(res_df$padj)]
+
+go_mf <- enrichGO(gene = de_genes_deseq,
+                  universe = universe_deseq,
+                  OrgDb = org.Hs.eg.db,
+                  keyType = "ENSEMBL",
+                  ont = "MF",
+                  pAdjustMethod = "BH",
+                  pvalueCutoff = 0.05,
+                  readable = TRUE)
+
+dotplot(go_mf, showCategory = 15) +
+    labs(title = "GO Molecular Function - ORA (DESeq2 genes)") +
+    theme_pub
+```
+
+**Discussion: comparing BP and MF results.** The two ontologies tell different parts of the same biological story.
+
+The BP terms describe *what is changing* at the cellular level: dexamethasone reshapes cell behavior - blood vessel formation (angiogenesis), cell migration, cytoskeletal organization (actin filament organization), and differentiation programs. 
+
+The MF terms describe *how the gene products do their job* at the molecular level: TF binding tells us that many DEGs are regulators of other genes' expression, consistent with dexamethasone acting through the glucocorticoid receptor - itself a TF that rewires transcriptional programs. Actin binding connects directly to the actin filament organization we saw in BP. Extracellular matrix structural constituents point to tissue remodeling, which underpins the angiogenesis and cell migration themes from BP. 
+
+Seeing consistent themes across ontologies increases confidence that the signal is biologically coherent rather than a statistical artifact. This is why it's good practice to explore multiple ontologies (and KEGG) rather than relying on a single one.
+
+---
+
+# Wrap-up
+
+Today we covered the two pillars of "what comes after DE":
+
+1. **Visualization** (Blocks 1–2): We learned the grammar of graphics with `ggplot2`, built publication-quality volcano and MA plots, created a heatmap of top DEGs with `pheatmap`, composed multi-panel figures with `patchwork`, and exported everything at publication resolution with `ggsave()`.
+
+2. **Biological interpretation** (Block 3): We used `clusterProfiler` for over-representation analysis (GO, KEGG) and gene set enrichment analysis (GSEA), and connected the statistical results back to what dexamethasone does biologically.
+
+**Key takeaways:**
+
+- ggplot2 gives you full control over every visual element - invest time learning the grammar and it pays off in every project.
+- Always save figures with `ggsave()`, not the Export button.
+- ORA and GSEA are complementary: ORA tests a defined gene list; GSEA uses the full ranking and avoids an arbitrary significance cutoff.
+- Enrichment results are only as good as your gene list - be mindful of your thresholds and background.
+
+**Tomorrow (Day 6)** we'll tackle real-world complications: detecting and visualising batch effects, including covariates (like cell line) in the model, and deciding when to apply batch correction. We'll also revisit the Airway dataset with a more complete model and discuss the Salmon vs STAR quantification choice.
+
+
+# License
+
+Partially adapted from materials by Stéphane Guillou, Software Carpentry ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), and the Harvard Chan Bioinformatics Core ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).

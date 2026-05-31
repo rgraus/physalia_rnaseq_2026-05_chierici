@@ -1,0 +1,453 @@
+---
+title: "Physalia Courses: RNA-Seq for Beginners - Bioconductor intro"
+date: "May, 2026"
+output: 
+  html_document:
+    theme: readable
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, echo=F, warning=F}
+knitr::opts_chunk$set(tidy.opts=list(width.cutoff=60), tidy=TRUE, warning=FALSE)
+```
+
+# Day 3: Welcome to Bioconductor
+
+Bioconductor is a collection of R packages designed for high-throughput bioinformatics analysis, with a focus on omics data, such as genomics, proteomics, images, and transcriptomics. 
+
+What makes Bioconductor so powerful is that these packages share data structures called *objects*. That means that you can take the output of one package and immediately use it as an input to other packages. For example, the same data object can flow from quality control, to normalization, to differential expression analysis.
+
+However, getting to the point of understanding how these *objects* work can be a real barrier to getting started in Bioconductor. Today, we'll break that barrier.
+
+## Installing Bioconductor
+
+Bioconductor has its own installer, which lives in a package called `BiocManager`. This needs to be installed first from CRAN (see pre-course setup):
+
+```{r, eval=FALSE}
+install.packages("BiocManager")
+```
+
+Then, to install Bioconductor packages, you use `BiocManager::install()` instead of the usual `install.packages()`.
+
+In the pre-course setup, you already installed the `SummarizedExperiment` package and the `airway` dataset with `BiocManager::install()`:
+
+```{r, eval=FALSE}
+BiocManager::install(c("SummarizedExperiment", "airway", "DESeq2"))
+```
+
+## Important note: lists in R
+
+To work with Bioconductor objects, you'll need to be comfortable with **lists**, one of R's fundamental data structures. A list is like a container that can hold different types of data (vectors, data frames, matrices, even other lists), each in its own slot.
+
+Here's a quick recap:
+
+```{r}
+my_list <- list(cat_names = c("Morris", "Julia"), 
+                hedgehog_names = "Spiny", 
+                dog_names = c("Rover", "Spot"))
+
+my_list
+```
+
+A list has a `length()` (number of elements):
+
+```{r}
+length(my_list)
+```
+
+If elements are named, you can retrieve the names:
+
+```{r}
+names(my_list)
+```
+
+You can access a single element by name with `$`:
+
+```{r}
+my_list$cat_names
+```
+
+Or with double brackets `[[]]`, by position or by name:
+
+```{r}
+my_list[[1]]
+my_list[["hedgehog_names"]]
+```
+
+**`[[]]` vs `[]`: an important distinction.** Double brackets `[[]]` extract the element itself (a vector, in this case). Single brackets `[]` return a *list of length 1* containing that element, preserving the list structure:
+
+```{r}
+my_list["hedgehog_names"]  # still a list!
+```
+
+In most cases, you want `[[]]` to get the actual contents.
+
+> **Why does this matter for Bioconductor?** A `SummarizedExperiment` object is essentially a coordinated collection of slots, very much like a list. The accessor functions we'll learn (`assay()`, `colData()`, `rowData()`) work like `[[]]`: they extract the contents of a specific slot.
+
+
+## Row names are often important in Bioconductor
+
+As we go on learning about Bioconductor objects, it's important to acknowledge the importance of **row names** in Bioconductor objects.
+
+In many R workflows, row names are discouraged. But in Bioconductor, row names are essential: the count matrix uses gene IDs as row names and sample IDs as column names, and these names are what keeps everything aligned across the different slots of a `SummarizedExperiment`.
+
+We'll see this in action shortly when we learn about `rowData()`.
+
+
+# The `SummarizedExperiment` class
+
+Data in bioinformatics is often complex: you have expression measurements, sample annotations, and gene annotations, and they all need to stay in sync. To deal with this, Bioconductor developers created specialized data containers (called "classes") that bundle related data together.
+
+The most important one for RNA-Seq is the **`SummarizedExperiment`** (SE).
+
+Here is a visual representation of the `SummarizedExperiment` class (Ctrl+Click or Command+Click on the link):
+
+```{r, fig.cap="SummarizedExperiment", echo=FALSE, message=FALSE}
+knitr::include_graphics("https://drive.google.com/uc?export=view&id=1e3XCMKNz9_Xej0G1l6OVL48A3WinrGMO")
+```
+
+Think of an SE as a "three-slot container":
+
+- **One (or more) assay(s)** containing the quantitative data 
+  (e.g., raw counts), stored as a matrix. Genes are rows, samples are columns.
+
+- **Sample metadata** (`colData`): a table describing the samples.
+  Its rows match the columns of the assay, one row per sample.
+
+- **Feature metadata** (`rowData`): a table describing the genes/features.
+  Its rows match the rows of the assay, one row per gene.
+  
+The key property of a `SummarizedExperiment` is **coordination**: when you subset the object (e.g., remove a sample), all three slots are updated together automatically. You can never accidentally end up with a count matrix that doesn't match its metadata. For example, if we had to exclude one sample from the assay, it would be automatically removed from the sample metadata in the same operation.
+
+The metadata slots can grow (add new columns) without affecting the other slots.
+
+## Creating a SummarizedExperiment
+
+To create a SummarizedExperiment, we will load the individual components in the workspace, i.e the count matrix, the sample and gene metadata, from CSV files. This is how RNA-Seq data are typically organized after raw data processing.
+
+If you're continuing from the previous Day 3 script, the objects `count_matrix`, `sample_metadata`, and `gene_metadata` should already be in your environment. If you're starting fresh, re-import them:
+
+```{r}
+count_matrix <- read.delim("data/count_matrix.txt", sep = "\t", row.names = 1)
+count_matrix <- as.matrix(count_matrix)
+
+count_matrix[1:5, ]
+dim(count_matrix)  # genes x samples
+```
+
+```{r}
+sample_metadata <- read.csv("data/sample_metadata.csv")
+sample_metadata
+dim(sample_metadata)
+```
+
+```{r}
+gene_metadata <- read.csv("data/gene_metadata.csv")
+gene_metadata[1:10, 1:4]
+dim(gene_metadata)
+```
+
+### Checking alignment
+
+Before combining these into an SE, we must verify that the gene IDs and sample IDs are consistent across all three objects. This is a critical sanity check — misaligned data would give us wrong results downstream.
+
+The function `stopifnot()` is perfect for this: it checks a condition and throws an error if it's not `TRUE`.
+
+```{r, eval=FALSE}
+stopifnot(rownames(count_matrix) == gene_metadata$gene_id) # genes
+stopifnot(colnames(count_matrix) == sample_metadata$sample_id) # samples
+```
+
+If the check passes silently, we're good! If the order doesn't match, we can fix it with `match()`:
+
+```{r, eval=FALSE}
+# it's fine to run this even if the gene names are already matched
+
+# reorder gene metadata to match count matrix row order
+tempidx <- match(rownames(count_matrix), gene_metadata$gene_id)
+gene_metadata <- gene_metadata[tempidx, ]
+
+# reorder sample metadata to match count matrix column order
+tempidx <- match(colnames(count_matrix), sample_metadata$sample_id)
+sample_metadata <- sample_metadata[tempidx, ]
+
+# verify
+all.equal(rownames(count_matrix), gene_metadata$gene_id)
+all.equal(colnames(count_matrix), sample_metadata$sample_id)
+```
+
+### Constructing the SE
+
+We will create a `SummarizedExperiment` from these tables:
+
+- The count matrix will be used as the **`assay`** slot
+- The table describing the samples will be used as the **sample metadata** slot
+- The table describing the genes will be used as the **features metadata** slot
+
+We put the pieces together using the `SummarizedExperiment()` constructor:
+
+```{r, message=FALSE, warning=FALSE}
+library("SummarizedExperiment")
+```
+
+```{r}
+se <- SummarizedExperiment(assays = list(counts = count_matrix),
+                           colData = sample_metadata,
+                           rowData = gene_metadata)
+se
+
+```
+
+That's it! We now have a single R object that holds our entire dataset: counts, sample information, and gene annotations - all linked together.
+
+
+## Saving and loading SE objects
+
+Exporting data to CSV files has limitations: you can lose data type information, and a CSV can only hold a single flat table. An SE contains multiple linked components, so CSV isn't ideal.
+
+Instead, we use R's built-in serialization: `saveRDS()` saves any R object to a binary file, and `readRDS()` loads it back — preserving the exact structure, data types, and metadata.
+
+```{r, eval=FALSE}
+# if needed:
+dir.create("data_output")
+```
+
+```{r}
+# save our SE for later use
+saveRDS(se, file="data_output/se.rds")
+
+# to verify it works: remove and reload
+rm(se)
+se <- readRDS("data_output/se.rds")
+se
+```
+
+**Rule of thumb:** Use `saveRDS()`/`readRDS()` when the data will be used again in R (like passing data between sessions or between Day 3 and Day 4). Use `write.csv()` when you need to share a table with someone who doesn't use R.
+
+## Accessing the SE slots
+
+Now let's explore our SE using the **accessor functions**. These are the main functions you'll use every time you work with a SummarizedExperiment.
+
+**The assay (count matrix):**
+
+```{r}
+head(assay(se))
+dim(assay(se))
+```
+
+Here we only have one assay (`counts`). To see all available assays:
+
+```{r}
+assayNames(se)
+# access by name:
+head(assays(se)$counts)
+```
+
+> **Note:** `assays()` (plural) returns a list of all assay matrices — this is exactly the list concept from earlier! `assay()` (singular) is a shortcut that returns the first assay directly.
+
+**Experiment-wide metadata:**
+
+```{r}
+metadata(se)  # empty for now
+```
+
+`metadata()` is a general-purpose list where you can store anything about the experiment:
+
+```{r}
+metadata(se)$description <- "Airway smooth muscle RNA-Seq (Himes et al., 2014). Raw counts from featureCounts."
+metadata(se)
+```
+
+**Sample metadata:**
+
+```{r}
+colData(se)
+dim(colData(se))
+```
+
+**Gene/feature metadata:**
+
+```{r}
+head(rowData(se))
+dim(rowData(se))
+```
+
+## Subsetting a SummarizedExperiment
+
+We can subset a SummarizedExperiment just like a matrix or data frames, using `[rows, columns]`. The beauty is that all slots are subset together.
+
+Below, we create a new SE that contains only the first 5 genes and the first 3 samples:
+
+```{r}
+se1 <- se[1:5, 1:3]
+se1
+```
+
+Notice how the sample and gene metadata were automatically subset to match:
+
+```{r}
+colData(se1)
+rowData(se1)
+```
+
+We can also use **logical vectors** based on metadata to subset. For instance, to keep only dexamethasone-treated samples:
+
+```{r}
+se_treated <- se[, colData(se)$condition == "dexamethasone"]
+se_treated
+colData(se_treated)
+```
+
+Or to keep only protein-coding genes:
+
+```{r}
+# gene_biotype has some NAs, so we use which() to keep only the rows where the condition is definitely TRUE
+se_pc <- se[which(rowData(se)$gene_biotype == "protein_coding"), ]  
+se_pc
+```
+
+You can combine row and column subsetting in a single operation — the SE guarantees everything stays in sync.
+
+
+## Exercises
+
+Work through these exercises using the `se` object you just created. The goal is to get comfortable with the SE accessors and subsetting.
+
+(1) Create a new SE object called `se_mirna_untrt` keeping only **miRNA** genes (check `gene_biotype` in `rowData` and recall the NA issue above) and **untreated** samples (check `condition` in `colData`). How many genes and samples does it contain? Inspect `assay()`, `colData()`, and `rowData()` on the result.
+
+```{r}
+## YOUR CODE HERE
+# Hint: you need to subset on both rows and columns at once:
+# se[<row condition>, <column condition>]
+```
+
+```{r}
+se_mirna_untrt <- se[which(rowData(se)$gene_biotype == "miRNA"), colData(se)$condition == "untreated"]
+se_mirna_untrt
+
+assay(se_mirna_untrt)
+colData(se_mirna_untrt)
+rowData(se_mirna_untrt)
+```
+
+(2) Extract the count values (from the assay) for the **first 5 genes** in the **dexamethasone-treated** samples only.
+
+Then, extract the counts for those same first 5 genes, but only in cell line **N61311**.
+
+```{r}
+## YOUR CODE HERE
+# Hint 1: assay(se)[<rows>, <columns>]
+# Hint 2: use colData(se)$condition for the first part
+#          and colData(se)$cell_line for the second part
+```
+
+```{r}
+# first 5 genes, dexamethasone-treated samples
+assay(se)[1:5, colData(se)$condition == "dexamethasone"]
+
+# first 5 genes, cell line N61311 only
+assay(se)[1:5, colData(se)$cell_line == "N61311"]
+```
+
+(3) Subset the SE to keep only **protein-coding genes**. Save this as a new object `se_pc`.
+
+  - (a) How many genes were removed by this filtering step?
+
+  - (b) What fraction of the total counts (across all samples) do protein-coding genes represent? (Hint: compare `sum(assay(se_pc))` to `sum(assay(se))`.)
+
+  - (c) (optional) Save `se_pc` to a file using `saveRDS()`, then load it back with `readRDS()` and verify the dimensions match.
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+# Hint for (a): compare dim(se) and dim(se_pc)
+# Hint for (b): sum(assay(...)) gives total counts across the whole matrix
+```
+
+```{r}
+se_pc <- se[which(rowData(se)$gene_biotype == "protein_coding"), ]
+
+# (a) How many genes removed?
+cat("Original:", nrow(se), "genes\n")
+cat("Protein-coding:", nrow(se_pc), "genes\n")
+cat("Removed:", nrow(se) - nrow(se_pc), "genes\n")
+
+# (b) Fraction of total counts
+total_all <- sum(assay(se))
+total_pc <- sum(assay(se_pc))
+cat("Protein-coding genes carry", round(total_pc / total_all * 100, 1),
+    "% of all counts\n")
+
+# (c) Save and reload
+saveRDS(se_pc, file = "data_output/se_protein_coding.rds")
+se_pc_reloaded <- readRDS("data_output/se_protein_coding.rds")
+stopifnot(all.equal(dim(se_pc), dim(se_pc_reloaded)))
+cat("Verified: dimensions match after save/reload\n")
+```
+
+## Adding variables to metadata
+
+We can add new columns to the sample or gene metadata at any time: the other slots are unaffected.
+
+For example, let's add a fictional `batch` column to record the sequencing batch for each sample.
+
+```{r}
+colData(se)$batch <- c("batch1", "batch1", "batch2", "batch2",
+                       "batch1", "batch1", "batch2", "batch2")
+colData(se)
+```
+
+> **Why is this useful?** Batch information becomes important when we look for batch effects on Day 6. Recording it in the SE keeps everything together in one object.
+
+This illustrates that the metadata slots can grow (add more columns) without affecting the assay or the other metadata slot.
+
+
+# RangedSummarizedExperiment
+
+In addition to the three slots we've seen, it is also possible to store **genomic range** information: the chromosomal coordinates of each gene or feature.
+
+In fact, the airway dataset comes pre-packaged in Bioconductor as a `RangedSummarizedExperiment`:
+
+```{r}
+library(airway)
+data(airway)
+airway
+```
+
+This is essentially what we built from scratch — but with an extra layer of genomic coordinates. We can use the same accessor functions:
+
+```{r}
+head(assay(airway))
+colData(airway)
+head(rowData(airway))
+metadata(airway)  # experiment-wide metadata
+```
+
+The additional accessor `rowRanges()` gives us the genomic coordinates of each gene:
+
+```{r}
+rowRanges(airway)
+```
+
+These coordinates allow for operations such as subsetting genes by genomic region — for example, finding all genes in a specific chromosomal interval. This is a more advanced feature that we won't use in this course, but it's good to know it exists.
+
+```{r}
+rowRanges(airway)[[1]]
+rowRanges(airway)[[1]][2]
+```
+
+Below, for example, we subset features between bases 1M and 2M on chromosome 7:
+
+```{r}
+roi <- GRanges(seqnames = "7", ranges = 1e6:2e6)
+subsetByOverlaps(airway, roi)
+```
+
+# The big picture
+
+We built our SE from flat files to understand the structure. In practice, many Bioconductor workflows (including DESeq2, which we'll use on Day 4) will accept or produce SummarizedExperiment objects. Understanding what's inside them and how to access and subset them is the foundation for everything that follows.
+
+# License
+
+Partially abridged from Software Carpentry ([Creative Commons - Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/)), Laurent Gatto, and Ted Laderas.

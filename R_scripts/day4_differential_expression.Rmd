@@ -1,0 +1,702 @@
+---
+title: "Physalia Courses: RNA-Seq for Beginners - Differential Expression"
+date: "May, 2026"
+output: 
+  html_document:
+    theme: readable
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, echo=F, warning=F}
+library(edgeR)
+library(limma)
+library(ggplot2)
+library(SummarizedExperiment)
+knitr::opts_chunk$set(tidy.opts=list(width.cutoff=60), tidy=TRUE, warning=FALSE)
+```
+
+
+# Day 4: From counts to differentially expressed genes
+
+Last time we imported our RNA-Seq data into R, assembled it into a `SummarizedExperiment`, and explored normalization. Today we take the next step: we'll identify genes whose expression changes between dexamethasone-treated and untreated airway smooth muscle cells.
+
+We'll use **limma-voom** as our primary tool, then run the same analysis with **DESeq2** to compare. Both tools follow the same conceptual recipe:
+
+1. Organize and filter the count data
+2. Normalize (adjust for technical differences between samples)
+3. Fit a statistical model
+4. Define the comparison of interest (contrast)
+5. Extract and interpret results
+
+Keeping this shared recipe in mind will make both tools feel familiar rather than like two separate worlds.
+
+> **A note on plotting.** We haven't formally covered `ggplot2` yet: that's tomorrow (Day 5), where we'll build publication-quality figures. Today, the plots you'll create in the exercises use **base R** (`plot()`, `boxplot()`, `heatmap()`, etc.), which is enough for quick diagnostics. Some of the plots shown in the instructor walk-through use `ggplot2` as a preview: don't worry about the syntax for those, focus on *what* the plots show.
+
+
+## Load the data
+
+We start from the `SummarizedExperiment` we saved at the end of Day 3. This object contains the raw count matrix, sample metadata, and gene annotations — all bundled together.
+
+If you're picking up from yesterday's session, the file should be in your `data_output/` folder. If not, we've provided a pre-staged copy.
+
+```{r load-data}
+se <- readRDS("data_output/se.rds")
+se
+```
+
+Let's remind ourselves of the experimental design:
+
+```{r recap-design}
+colData(se)[, c("sample_id", "condition", "cell_line")]
+table(colData(se)$condition)
+```
+
+We have 4 dexamethasone-treated and 4 untreated samples, from 4 different cell lines. Today we'll treat this as a simple two-group comparison. (On Day 6, we'll revisit this dataset and account for the cell-line effect as a covariate.)
+
+
+# Block 1 — Sample-level quality control
+
+Before running any statistical test, we need to check whether the samples behave as expected. Do treated and untreated samples form distinct groups? Are there outliers or unexpected patterns?
+
+## Build a DGEList and filter genes
+
+The `DGEList` is edgeR's data container — similar to the `SummarizedExperiment`, but specifically designed for differential expression workflows. limma-voom works directly with `DGEList` objects.
+
+```{r build-dgelist}
+# extract the pieces from the SE
+counts <- assay(se, "counts")
+sample_info <- as.data.frame(colData(se))
+
+# make sure condition is a factor with "untreated" as reference
+sample_info$condition <- factor(sample_info$condition,
+                                levels = c("untreated", "dexamethasone"))
+
+# build the DGEList
+dge <- DGEList(counts = counts, samples = sample_info)
+dge
+dge$samples$condition
+```
+
+On Day 3 we removed genes with very low total counts using a simple threshold. Today we use `filterByExpr()`, a smarter approach from edgeR. It takes the experimental design into account: a gene is kept only if it has enough counts in enough samples *within at least one group* to be worth testing (by default: at least 10 counts in the smallest group sample size). Internally, the function works on CPM values: see the function documentation (`?filterByExpr`).
+
+```{r filter-genes}
+# design is needed so filterByExpr knows the group structure
+design <- model.matrix(~ 0 + condition, data = sample_info)
+colnames(design)
+
+keep <- filterByExpr(dge, design = design)
+table(keep)
+
+dge <- dge[keep, , keep.lib.sizes = FALSE]
+dim(dge)
+```
+
+**Why `keep.lib.sizes = FALSE`?** When we remove genes, the total counts per sample change. Setting this to `FALSE` tells edgeR to recalculate library sizes after filtering, which gives more accurate normalization.
+
+
+## Compute TMM normalization factors
+
+This should look familiar from Day 3:
+
+```{r tmm-norm}
+dge <- calcNormFactors(dge, method = "TMM")
+dge$samples
+```
+
+Remember: `calcNormFactors()` does not change the counts. It stores a scaling factor per sample that will be used downstream by voom.
+
+
+## Compute log-CPM for exploratory plots
+
+For QC plots we need transformed expression values. Log-CPM (log2 counts per million) is the standard choice: it adjusts for library size and puts the data on a scale where the variance is more stable.
+
+```{r logcpm}
+logcpm <- cpm(dge, log = TRUE, prior.count = 2)
+```
+
+The `prior.count` argument adds a small number before taking the log, which prevents genes with zero counts from producing `-Inf` values. A value of 2 is a common default.
+
+
+## Exercise 1 — Sample-level QC
+
+The goal here is to see whether the samples cluster by treatment (`condition`) or by something else. We'll make two plots: a PCA and a sample-sample correlation heatmap.
+
+**Part A: PCA.** Run PCA on the `logcpm` matrix and plot PC1 vs PC2, colouring the points by `condition`. Use base R `plot()`.
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: PCA expects samples as rows, but logcpm has samples as columns.
+##         Use t() to transpose it.
+## Hint 2: prcomp(t(logcpm), center = TRUE, scale. = TRUE)
+##         PC scores are in pca$x (samples in rows, PCs in columns)
+## Hint 3: to colour by condition, turn it into an integer code:
+##         col = as.integer(dge$samples$condition)
+##         add a legend() afterwards
+```
+
+```{r ex1-pca}
+# PCA on transposed matrix (samples as rows)
+pca <- prcomp(t(logcpm), center = TRUE, scale. = TRUE)
+
+# percentage of variance explained
+pct_var <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+
+# plot PC1 vs PC2
+condition <- dge$samples$condition
+plot(pca$x[, 1], pca$x[, 2],
+     col = as.integer(condition),
+     pch = 19, cex = 1.5,
+     xlab = paste0("PC1 (", pct_var[1], "%)"),
+     ylab = paste0("PC2 (", pct_var[2], "%)"),
+     main = "PCA — all genes")
+legend("center", legend = levels(condition),
+       col = seq_along(levels(condition)), pch = 19)
+```
+
+**Part B: Sample-sample correlation heatmap.** Compute pairwise Pearson correlations between samples and display them as a heatmap using base R `heatmap()`.
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: cor(logcpm) gives the sample-sample correlation matrix
+## Hint 2: heatmap(cor_matrix, symm = TRUE) — the symm=TRUE argument
+##         tells heatmap() the matrix is symmetric, so rows and columns
+##         get the same ordering
+```
+
+```{r ex1-heatmap}
+# sample-sample correlation
+cor_matrix <- cor(logcpm, method = "pearson")
+
+heatmap(cor_matrix, symm = TRUE,
+        main = "Sample-sample correlation")
+```
+
+**Bonus:** Re-run the PCA using only the 500 most variable genes instead of all genes. Does the separation between treated and untreated samples improve?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint: use apply(..., 1, var) to get per-gene variance,
+##       then order() or sort() to pick the top 500.
+##       Subset logcpm to those genes before running prcomp().
+```
+
+```{r ex1-pca-bonus}
+# calculate variance per gene
+gene_vars <- apply(logcpm, 1, var)
+
+# select top 500 most variable genes
+top500 <- names(sort(gene_vars, decreasing = TRUE))[1:500]
+
+# PCA on transposed matrix (samples as rows), top 500 genes only
+pca_top <- prcomp(t(logcpm[top500, ]), center = TRUE, scale. = TRUE)
+
+# percentage of variance explained
+pct_var_top <- round(100 * pca_top$sdev^2 / sum(pca_top$sdev^2), 1)
+
+# plot
+plot(pca_top$x[, 1], pca_top$x[, 2],
+     col = as.integer(condition),
+     pch = 19, cex = 1.5,
+     xlab = paste0("PC1 (", pct_var_top[1], "%)"),
+     ylab = paste0("PC2 (", pct_var_top[2], "%)"),
+     main = "PCA — top 500 most variable genes")
+legend("center", legend = levels(condition),
+       col = seq_along(levels(condition)), pch = 19)
+```
+
+**Discussion questions:**
+
+- Do samples cluster by treatment? (You should see treated and untreated samples separate, especially on PC1.)
+- Do you notice any secondary structure? (Look at cell-line effects — some pairs of treated/untreated samples from the same cell line may cluster together. We'll address this on Day 6.)
+- **Bonus discussion:** How does restricting to the top 500 most variable genes change the PCA plot compared to using all genes? Which version shows clearer separation, and why might that be?
+
+
+# Block 2 — The limma-voom pipeline
+
+## Experimental design and contrasts
+
+The **design matrix** tells limma what groups exist in the experiment. We already built it above during filtering; let's look at it more carefully:
+
+```{r design-matrix}
+design <- model.matrix(~ 0 + condition, data = dge$samples)
+colnames(design)
+design
+```
+
+We use the `~ 0 + condition` formula (no intercept). This gives us one column per group, where each coefficient represents that group's mean expression. The alternative, `~ condition`, would give an intercept (= reference group mean) and a single coefficient for the *difference* between groups. Both are mathematically equivalent, but the `~ 0 +` form makes writing contrasts more intuitive for beginners.
+
+A **contrast** defines the comparison we want to make. In our case: dexamethasone minus untreated.
+
+```{r contrasts}
+contr <- makeContrasts(
+    DexVsUntrt = conditiondexamethasone - conditionuntreated,
+    levels = design
+)
+contr
+```
+
+The contrast `DexVsUntrt` will give us positive log-fold-changes for genes that are *upregulated* by dexamethasone, and negative values for genes that are *downregulated*.
+
+
+## The voom transformation
+
+Count data have a specific statistical property: genes with higher average expression also tend to have higher variance. This **mean-variance relationship** violates the assumptions of standard linear models, which expect constant variance.
+
+**voom** solves this by:
+
+1. Converting counts to log2-CPM (using the TMM normalization factors).
+2. Fitting a preliminary linear model to estimate residual variances.
+3. Fitting a smooth curve to the mean-variance trend.
+4. Using this curve to assign a **precision weight** to each observation — so that noisier observations (low counts) get less influence in the final model.
+
+```{r voom, fig.width=6}
+v <- voom(dge, design, plot = TRUE)
+```
+
+**Reading the voom plot:** The x-axis is average log2 expression, the y-axis is the square root of the residual standard deviation. The red curve is the fitted trend. In a well-filtered dataset, this curve should decrease smoothly from left to right — genes with higher expression have more stable variance. If the left side of the plot shows a sharp spike or erratic behavior, it usually means too many low-count genes survived filtering.
+
+> **What does voom produce?** The `v` object is an `EList` containing: `v$E` (log2-CPM values), `v$weights` (precision weights), `v$design` (the design matrix), and `v$targets` (sample info).
+
+Let's see what a "bad" voom plot looks like by running voom on the *unfiltered* data:
+
+```{r voom-bad, fig.width=6}
+# for comparison only: voom on unfiltered data
+dge_unfiltered <- DGEList(counts = counts, samples = sample_info)
+dge_unfiltered <- calcNormFactors(dge_unfiltered)
+voom(dge_unfiltered, design, plot = TRUE)
+```
+
+The noisy left tail in this plot is exactly why we filter before running voom.
+
+
+## Fit the linear model
+
+With the voom-transformed data and precision weights, we fit a linear model for each gene using `lmFit()`:
+
+```{r lmfit}
+fit <- lmFit(v, design)
+```
+
+Then we apply our contrast to extract the comparison of interest:
+
+```{r contrast-fit}
+fit2 <- contrasts.fit(fit, contr)
+```
+
+Finally, `eBayes()` applies **empirical Bayes shrinkage** to the gene-wise variances. The idea: genes with very few reads have unreliable variance estimates: they might look wildly significant or completely flat just by chance. eBayes borrows information across *all* genes to stabilize these estimates, effectively pulling extreme variances towards a common trend. This gives more reliable p-values, especially for genes with low to moderate expression.
+
+```{r ebayes}
+fit2 <- eBayes(fit2)
+```
+
+
+## Extract the results
+
+The `topTable()` function extracts the results for a given contrast. Note that we must pass the name of the contrast we used in the `makeContrasts` function above: in this case, `DexVsUntrt`. With `number = Inf`, `topTable()` returns all genes (not just the top ones):
+
+```{r toptable}
+tt <- topTable(fit2, coef = "DexVsUntrt", number = Inf)
+head(tt)
+```
+
+What the columns mean:
+
+- logFC: log2 fold change (dexamethasone vs untreated). Positive = upregulated by dex.
+- AveExpr: average log2 expression across all samples.
+- t: moderated t-statistic (logFC divided by its shrunken standard error).
+- P.Value: raw p-value from the moderated t-test.
+- adj.P.Val: p-value adjusted for multiple testing (Benjamini-Hochberg FDR).
+- B: log-odds that the gene is differentially expressed (less commonly used).
+
+How many genes are differentially expressed at FDR < 0.05?
+
+```{r count-de}
+sum(tt$adj.P.Val < 0.05)
+```
+
+How many with both FDR < 0.05 **and** absolute log2 fold change > 1?
+
+```{r count-de-lfc}
+sum(tt$adj.P.Val < 0.05 & abs(tt$logFC) > 1)
+```
+
+
+## Exercise 2 — Explore the results table
+
+**Part A:** Identify the 5 genes with the lowest adjusted p-value. What are their log fold changes? Are they up- or down-regulated by dexamethasone?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint: topTable already sorts by p-value, so head() does the job
+```
+
+```{r ex2-top5}
+head(tt, 5)
+
+# or equivalently, using the full table:
+tt_sorted <- tt[order(tt$adj.P.Val), ]
+head(tt_sorted, 5)
+```
+
+**Part B:** For the top gene (lowest adj.P.Val), show the individual log-CPM values across the two conditions using a **stripchart**.
+
+> **Why not a boxplot?** With only 4 samples per group, a boxplot would be misleading: quartiles are nearly meaningless at n = 4. A stripchart showing every data point is the honest choice at small sample sizes.
+
+*Optional:* overlay the mean of each group as a short horizontal mark (see hints).
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint 1: the top gene's ID is rownames(tt)[1];
+##         its log-CPM values are in v$E[gene_id, ]
+## Hint 2: base R has stripchart(y ~ x, vertical = TRUE, method = "jitter"),
+##         where y is the expression vector and x is the condition factor
+##
+## Hint 3 (optional — to overlay group means):
+##   - use tapply() to compute a per-group summary. It takes a vector, a
+##     grouping factor, and a function to apply to each group:
+##         group_means <- tapply(top_expr, condition, mean)
+##   - the stripchart places groups at x = 1, 2, ... so add marks with:
+##         points(x = 1:2, y = group_means, pch = "-", cex = 4)
+##     ('-' draws a short horizontal dash at each point)
+```
+
+```{r ex2-stripchart}
+top_gene  <- rownames(tt)[1]
+top_expr  <- v$E[top_gene, ]
+condition <- dge$samples$condition
+
+stripchart(top_expr ~ condition,
+           vertical = TRUE,
+           method   = "jitter",
+           pch      = 19, cex = 1.5,
+           col      = c("#E69F00", "#56B4E9"),
+           ylab     = "log2-CPM",
+           xlab     = "Condition",
+           main     = paste("Expression of", top_gene))
+
+# overlay group means (optional)
+group_means <- tapply(top_expr, condition, mean)
+points(x = 1:2, y = group_means, pch = "-", cex = 4)
+```
+
+
+
+**Part C:** Create a summary table: how many genes are up-regulated (logFC > 0) and how many are down-regulated (logFC < 0) at FDR < 0.05?
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint: filter tt to adj.P.Val < 0.05, then use table() on sign(logFC)
+##       or use sum() with two conditions
+```
+
+```{r ex2-updown}
+sig <- tt[tt$adj.P.Val < 0.05, ]
+table(direction = ifelse(sig$logFC > 0, "up", "down"))
+```
+
+
+# Block 3 — Diagnostics, sanity checks, and DESeq2 comparison
+
+## Diagnostic plots
+
+### p-value histogram
+
+A histogram of raw p-values is one of the most informative diagnostics in DE analysis. In an ideal experiment with real signal, you expect a flat distribution (the null genes) with a peak near zero (the truly DE genes).
+
+```{r pval-hist}
+hist(tt$P.Value, breaks = 50, col = "grey80",
+     main = "Distribution of raw p-values",
+     xlab = "p-value")
+```
+
+**What to look for:**
+
+- A clear peak near 0 plus a roughly uniform distribution to the right = good signal.
+- A peak near 1 = potential issues with independent filtering or model misspecification.
+- A U-shape = something may be wrong with the model or the data.
+
+### MA plot
+
+The MA plot shows log-fold-change (M) versus average expression (A). It gives an overview of the magnitude and direction of changes across the expression range.
+
+> **A naming pitfall.** Both `limma` and `DESeq2` export a function called `plotMA()`. When both packages are loaded, R will pick whichever was attached *last*, which may not be what you want, and the function signatures differ. To avoid confusion, we fully qualify the call as `limma::plotMA()`.
+
+We also need to be careful with the `status` argument that highlights significant genes: by default `topTable()` sorts genes by p-value, so the status vector would be in the wrong order relative to `fit2`. To align them, we re-extract the topTable with `sort.by = "none"`:
+
+```{r ma-plot}
+# retrieve results in the ORIGINAL order of genes in fit2 (not sorted by p-value)
+tt_unsorted <- topTable(fit2, coef = "DexVsUntrt", number = Inf, sort.by = "none")
+
+# build a status vector with clean labels
+status_vec <- ifelse(tt_unsorted$adj.P.Val < 0.05, "Significant", "Not significant")
+
+limma::plotMA(fit2, coef = "DexVsUntrt",
+              status = status_vec,
+              values = c("Significant", "Not significant"),
+              col = c("red", "grey60"),
+              cex = c(0.6, 0.3),
+              main = "MA plot — DexVsUntrt")
+```
+
+Significant genes (FDR < 0.05) are highlighted in red. Notice how the cloud of non-significant genes is centered around logFC = 0, and how genes with very low expression (left side) tend to have larger fold changes. This is the mean-variance effect that voom corrects for.
+
+
+### Volcano plot
+
+A volcano plot displays statistical significance (−log10 adjusted p-value) versus effect size (log fold change). The most interesting genes — large fold change *and* high significance — sit in the upper corners.
+
+> The volcano plot below is built with `ggplot2` as a **preview** of what we'll do on Day 5. Don't worry about the syntax: focus on the structure of the plot itself.
+
+```{r volcano}
+tt$significant <- tt$adj.P.Val < 0.05 & abs(tt$logFC) > 1
+
+ggplot(tt, aes(x = logFC, y = -log10(adj.P.Val), color = significant)) +
+    geom_point(size = 0.5, alpha = 0.5) +
+    scale_color_manual(values = c("grey60", "red")) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "blue") +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "blue") +
+    labs(title = "Volcano plot — DexVsUntrt",
+         x = "log2 fold change",
+         y = "-log10(adjusted p-value)") +
+    theme_bw() +
+    theme(legend.position = "bottom")
+```
+
+We'll make a polished, publication-ready version of this plot tomorrow on Day 5.
+
+
+## Gene annotation
+
+Our results table uses Ensembl gene IDs, which aren't easy to interpret at a glance. Let's add gene symbols using `AnnotationDbi` and the human annotation database `org.Hs.eg.db`.
+
+```{r annotation, message=FALSE}
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+```
+
+The `mapIds()` function maps between different types of gene identifiers:
+
+```{r add-symbols}
+# strip version numbers from Ensembl IDs (e.g., ENSG00000000003.15 -> ENSG00000000003)
+ensembl_ids <- sub("\\..*", "", rownames(tt))
+
+tt$ensembl_id <- ensembl_ids
+tt$symbol <- mapIds(org.Hs.eg.db,
+                    keys = ensembl_ids,
+                    column = "SYMBOL",
+                    keytype = "ENSEMBL",
+                    multiVals = "first")
+```
+
+Now we can inspect the top genes with human-readable names:
+
+```{r top-genes-annotated}
+head(tt[, c("symbol", "logFC", "AveExpr", "adj.P.Val")], 10)
+```
+
+
+## Exercise 3 — Biological sanity check
+
+Dexamethasone is a glucocorticoid that activates well-known response genes. If our analysis is working correctly, several classical dex-responsive genes should appear among the top hits.
+
+**Check the following genes:** CRISPLD2, DUSP1, KLF15, PER1, ZBTB16. Are they in our results? What are their log fold changes and adjusted p-values? Are they in the expected direction (upregulated by dex)?
+
+> CRISPLD2 is the headline gene from the original Himes et al. (2014) paper that generated this dataset.
+
+```{r, eval=FALSE}
+## YOUR CODE HERE
+## Hint: subset tt where symbol is in c("CRISPLD2", "DUSP1", "KLF15", "PER1", "ZBTB16")
+```
+
+```{r ex3-sanity}
+sanity_genes <- c("CRISPLD2", "DUSP1", "KLF15", "PER1", "ZBTB16")
+tt[tt$symbol %in% sanity_genes, c("symbol", "logFC", "AveExpr", "adj.P.Val")]
+```
+
+All of these should show positive logFC (upregulated by dex) and highly significant adjusted p-values. If any of them were missing or going in the wrong direction, we'd want to investigate our model setup carefully.
+
+
+## Save the results
+
+Let's export the annotated results table for use on Day 5 (visualization and pathway analysis).
+
+```{r save-results}
+write.csv(tt, file = "data_output/top_DEGs_limma.csv", row.names = TRUE)
+```
+
+
+## DESeq2 comparison
+
+We've completed the analysis with limma-voom. Now let's run the **same comparison** with DESeq2 to check whether the two tools agree. We won't go through every step in detail — the goal is to see that the same biological conclusions emerge regardless of the method.
+
+DESeq2 works in three steps:
+
+1. **Normalization** — estimates sample-specific size factors (similar to TMM).
+2. **Dispersion estimation** — estimates gene-wise biological variability and shrinks extreme values towards a trend (similar to eBayes).
+3. **Model fitting and testing** — fits a generalized linear model and performs a Wald test for each gene.
+
+```{r deseq2, message=FALSE}
+library(DESeq2)
+```
+
+### Build a DESeqDataSet
+
+DESeq2 has its own data container, the `DESeqDataSet`. Like the `DGEList`, it holds counts and sample metadata. An important difference: DESeq2 expects **raw, unfiltered counts** and handles normalization internally.
+
+```{r dds-build}
+dds <- DESeqDataSetFromMatrix(countData = counts,
+                              colData = sample_info,
+                              design = ~ condition)
+```
+
+By default, R orders factor levels alphabetically, so "dexamethasone" would be the reference. We want "untreated" as the reference, just like we set up for limma:
+
+```{r dds-relevel}
+dds$condition <- relevel(dds$condition, ref = "untreated")
+```
+
+We apply a minimal pre-filter (same spirit as `filterByExpr`, but simpler):
+
+```{r dds-filter}
+dds <- dds[rowSums(counts(dds)) > 5, ]
+```
+
+### Run DESeq2
+
+The `DESeq()` function wraps all three steps:
+
+```{r dds-run}
+dds <- DESeq(dds)
+```
+
+### Extract results
+
+```{r dds-results}
+res <- results(dds, name = "condition_dexamethasone_vs_untreated")
+
+# convert to a data frame for easier manipulation
+res_df <- as.data.frame(res)
+res_df$ensembl_id <- sub("\\..*", "", rownames(res_df))
+
+head(res_df[order(res_df$padj), ], 5)
+```
+
+### Compare the two methods
+
+Let's join the limma-voom and DESeq2 results by Ensembl ID and see how they compare.
+
+```{r compare-merge}
+# prepare limma results for merging
+limma_df <- data.frame(
+    ensembl_id = tt$ensembl_id,
+    logFC_limma = tt$logFC,
+    padj_limma = tt$adj.P.Val
+)
+
+# prepare DESeq2 results for merging
+deseq_df <- data.frame(
+    ensembl_id = res_df$ensembl_id,
+    logFC_deseq = res_df$log2FoldChange,
+    padj_deseq = res_df$padj
+)
+
+# inner join — keep only genes present in both
+comp <- merge(limma_df, deseq_df, by = "ensembl_id")
+
+# remove rows with NA (DESeq2 may produce NAs for filtered genes)
+comp <- comp[complete.cases(comp), ]
+dim(comp)
+```
+
+**Fold-change correlation:**
+
+```{r compare-scatter}
+plot(comp$logFC_limma, comp$logFC_deseq,
+     pch = 19, cex = 0.3, col = rgb(0, 0, 0, 0.3),
+     xlab = "logFC (limma-voom)",
+     ylab = "log2FoldChange (DESeq2)",
+     main = "limma-voom vs DESeq2: log fold changes")
+abline(a = 0, b = 1, col = "red", lty = 2)
+
+# correlation
+cor(comp$logFC_limma, comp$logFC_deseq)
+```
+
+You should see a very tight correlation: the two methods largely agree on the *magnitude* of expression changes.
+
+**Overlap of significant genes at FDR < 0.05:**
+
+```{r compare-overlap}
+sig_limma <- comp$ensembl_id[comp$padj_limma < 0.05]
+sig_deseq <- comp$ensembl_id[comp$padj_deseq < 0.05]
+
+# shared
+n_both  <- length(intersect(sig_limma, sig_deseq))
+# limma only
+n_limma <- length(setdiff(sig_limma, sig_deseq))
+# DESeq2 only
+n_deseq <- length(setdiff(sig_deseq, sig_limma))
+
+cat("Significant in both: ", n_both, "\n")
+cat("limma-voom only:     ", n_limma, "\n")
+cat("DESeq2 only:         ", n_deseq, "\n")
+```
+
+We can also visualize the overlap as a Venn diagram:
+
+```{r}
+# install.packages("VennDiagram")
+library(VennDiagram)
+venn.diagram(
+    x = list("limma-voom" = sig_limma, "DESeq2" = sig_deseq),
+    filename = NULL,
+    fill = c("#56B4E9", "#E69F00"),
+    alpha = 0.5,
+    cat.cex = 1.2,
+    cex = 1.5,
+    main = "Significant genes (FDR < 0.05)",
+    main.cex = 1.3
+)
+```
+
+The vast majority of genes should be identified by both methods. The differences typically involve genes near the significance threshold — genes where one method just barely calls them significant and the other just barely doesn't.
+
+```{r save-deseq-results}
+write.csv(res_df, file = "data_output/top_DEGs_deseq2.csv", row.names = TRUE)
+
+# dump everything we need on Day 5 in a single RDS file
+day4_results <- list(
+  # limma-voom results
+  limma_tt = tt,              # topTable with symbol, ensembl_id columns
+  # DESeq2 results
+  deseq2_res = res_df,          # as.data.frame(results(dds)) + ensembl_id
+  # voom log2-CPM values
+  logcpm = v$E,
+  # sample metadata (condition, cell_line, etc.)
+  sample_info = dge$samples,
+  # filtered DGEList
+  dge = dge
+)
+
+saveRDS(day4_results, file = "data_output/day4_results.rds")
+```
+
+
+# Wrap-up
+
+Today we went from a count matrix to a list of differentially expressed genes. Here's what we covered:
+
+1. **Sample-level QC** (Block 1): PCA and correlation heatmaps showed us that treated and untreated samples separate clearly, giving us confidence that real biology drives the signal.
+
+2. **The limma-voom pipeline** (Block 2): We learned the full workflow — `DGEList → filterByExpr → calcNormFactors → voom → lmFit → contrasts.fit → eBayes → topTable` — and what each step does.
+
+3. **Diagnostics and DESeq2 comparison** (Block 3): p-value histograms, MA plots, and a volcano plot confirmed the analysis behaved well. Running DESeq2 on the same data showed strong agreement, reinforcing our confidence in the results.
+
+**Tomorrow (Day 5)** we'll turn these DEG lists into publication-quality figures (polished volcano plots, heatmaps, multi-panel figures) and perform functional enrichment analysis (GO, KEGG, GSEA) to interpret the results biologically.
+
+
+# License
+
+Partially adapted from the UC Davis Bioinformatics Core ([Creative Commons Zero v1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/)), and from Software Carpentry and the Harvard Chan Bioinformatics Core ([Creative Commons Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/)).
